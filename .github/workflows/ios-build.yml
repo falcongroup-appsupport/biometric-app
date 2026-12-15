@@ -1,6 +1,9 @@
 name: Falcon Biometrics iOS Build
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
 
 jobs:
@@ -25,16 +28,15 @@ jobs:
           xcodebuild -version
           flutter doctor -v
 
-      - name: Enable iOS
-        run: flutter config --enable-ios
+      - name: Configure Flutter
+        run: |
+          flutter config --enable-ios
+          flutter config --enable-swift-package-manager
 
-      - name: Enable Swift Package Manager
-        run: flutter config --enable-swift-package-manager
-
-      - name: Install Flutter dependencies
+      - name: Install dependencies
         run: flutter pub get
 
-      - name: Build iOS application
+      - name: Build iOS
         run: |
           flutter build ios \
             --release \
