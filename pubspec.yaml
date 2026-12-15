@@ -1,0 +1,46 @@
+name: falcon_biometrics
+
+description: "Falcon Group Biometric Attendance System"
+
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # User interface
+  cupertino_icons: ^1.0.8
+
+  # Camera
+  camera: any
+
+  # Face detection
+  google_mlkit_face_detection: ^1.0.3
+
+  geolocator: ^14.1.2
+  geocoding: ^5.0.1
+  permission_handler: ^13.0.2
+  tflite_flutter: ^0.12.1
+  image: ^4.13.1
+  flutter_secure_storage: ^11.2.0
+  uuid: ^4.6.0
+  dio: ^5.11.1
+  camera_android: ^0.10.13
+  camera_platform_interface: ^2.15.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/models/mobilefacenet.tflite
+    - assets/models/minifasnet_v2.tflite

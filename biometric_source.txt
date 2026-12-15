@@ -1,0 +1,5578 @@
+========================================
+E:\falconBiometrics\lib\features\liveness\config\liveness_config.dart
+========================================
+
+class LivenessConfig {
+
+  LivenessConfig._();
+
+  static const int requiredChallenges = 2;
+
+  static const int minimumFaceSize = 70;
+
+  static const double eyeOpenThreshold = 0.75;
+
+  static const double eyeClosedThreshold = 0.25;
+
+  static const double frontYawThreshold = 10.0;
+
+  static const double headTurnThreshold = 20.0;
+
+  static const int requiredStableFrames = 3;
+
+  static const Duration challengeTimeout =
+  Duration(seconds: 10);
+
+  static const Duration sessionTimeout =
+  Duration(seconds: 30);
+
+  static const Duration minimumFrameInterval =
+  Duration(milliseconds: 80);
+
+  static const Duration maximumFrameGap =
+  Duration(milliseconds: 750);
+}
+
+========================================
+E:\falconBiometrics\lib\features\liveness\models\liveness_challenge.dart
+========================================
+
+enum LivenessChallenge {
+
+  blink,
+
+  turnLeft,
+
+  turnRight;
+
+  String get label {
+
+    switch (this) {
+
+      case LivenessChallenge.blink:
+        return 'Blink your eyes';
+
+      case LivenessChallenge.turnLeft:
+        return 'Turn your head left';
+
+      case LivenessChallenge.turnRight:
+        return 'Turn your head right';
+    }
+  }
+
+  String get apiValue {
+
+    switch (this) {
+
+      case LivenessChallenge.blink:
+        return 'BLINK';
+
+      case LivenessChallenge.turnLeft:
+        return 'TURN_LEFT';
+
+      case LivenessChallenge.turnRight:
+        return 'TURN_RIGHT';
+    }
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\liveness\models\liveness_result.dart
+========================================
+
+import 'liveness_challenge.dart';
+
+enum LivenessStatus {
+
+  waiting,
+
+  inProgress,
+
+  completed,
+
+  failed,
+
+  expired
+}
+
+class LivenessResult {
+
+  final LivenessStatus status;
+
+  final LivenessChallenge? currentChallenge;
+
+  final int completedChallenges;
+
+  final int totalChallenges;
+
+  final String message;
+
+  const LivenessResult({
+
+    required this.status,
+
+    this.currentChallenge,
+
+    required this.completedChallenges,
+
+    required this.totalChallenges,
+
+    required this.message,
+  });
+
+  bool get isCompleted =>
+      status == LivenessStatus.completed;
+
+  bool get isFailed =>
+      status == LivenessStatus.failed;
+
+  bool get isExpired =>
+      status == LivenessStatus.expired;
+
+  double get progress {
+
+    if (totalChallenges == 0) {
+      return 0.0;
+    }
+
+    return completedChallenges /
+        totalChallenges;
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\liveness\screens\liveness_screen.dart
+========================================
+
+import 'dart:async';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/material.dart';
+
+import '../../camera/services/camera_service.dart';
+import '../../camera/widgets/face_guide_painter.dart';
+
+import '../config/liveness_config.dart';
+import '../models/liveness_challenge.dart';
+import '../models/liveness_result.dart';
+import '../services/liveness_camera_service.dart';
+import '../widgets/liveness_progress.dart';
+
+class LivenessScreen extends StatefulWidget {
+  const LivenessScreen({super.key});
+
+  @override
+  State<LivenessScreen> createState() =>
+      _LivenessScreenState();
+}
+
+class _LivenessScreenState
+    extends State<LivenessScreen>
+    with WidgetsBindingObserver {
+
+  final CameraService _cameraService =
+  CameraService();
+
+  final LivenessCameraService _livenessService =
+  LivenessCameraService();
+
+  CameraController? _cameraController;
+
+  StreamSubscription<LivenessResult>?
+  _resultSubscription;
+
+  StreamSubscription<String>?
+  _errorSubscription;
+
+  Timer? _countdownTimer;
+
+  final Stopwatch _sessionClock = Stopwatch();
+
+  Future<void> _operation = Future.value();
+
+  LivenessResult? _result;
+
+  bool _isLoading = true;
+
+  bool _isRunning = false;
+
+  bool _isBusy = false;
+
+  bool _isActive = true;
+
+  bool _isDisposed = false;
+
+  int _remainingSeconds =
+      LivenessConfig.sessionTimeout.inSeconds;
+
+  String? _errorMessage;
+
+  String _message =
+      'Initializing camera...';
+
+  bool get _canUpdate =>
+      mounted && !_isDisposed;
+
+  bool get _isCompleted =>
+      _result?.isCompleted == true;
+
+  // ==========================================
+  // INITIALIZATION
+  // ==========================================
+
+  @override
+  void initState() {
+    super.initState();
+
+    WidgetsBinding.instance.addObserver(this);
+
+    _resultSubscription =
+        _livenessService.results.listen(
+          _handleResult,
+        );
+
+    _errorSubscription =
+        _livenessService.errors.listen(
+          _handleError,
+        );
+
+    unawaited(
+      _enqueue(_initializeCamera),
+    );
+  }
+
+  // ==========================================
+  // SERIALIZE OPERATIONS
+  // ==========================================
+
+  Future<void> _enqueue(
+      Future<void> Function() action,
+      ) {
+    final next = _operation.then(
+          (_) => action(),
+    );
+
+    _operation = next.then<void>(
+          (_) {},
+
+      onError: (Object error, StackTrace stack) {
+        if (!_canUpdate) return;
+
+        setState(() {
+          _isLoading = false;
+          _isBusy = false;
+          _isRunning = false;
+          _errorMessage = error.toString();
+        });
+      },
+    );
+
+    return _operation;
+  }
+
+  // ==========================================
+  // INITIALIZE CAMERA
+  // ==========================================
+
+  Future<void> _initializeCamera() async {
+    if (!_canUpdate ||
+        !_isActive ||
+        _cameraController != null) {
+      return;
+    }
+
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+      _message = 'Initializing camera...';
+    });
+
+    CameraController? controller;
+
+    try {
+      controller =
+      await _cameraService.initializeCamera();
+
+      if (!_canUpdate || !_isActive) {
+        await controller.dispose();
+        return;
+      }
+
+      setState(() {
+        _cameraController = controller;
+        _isLoading = false;
+        _message = 'Ready for liveness verification';
+      });
+
+    } catch (error) {
+      if (!_canUpdate) return;
+
+      setState(() {
+        _isLoading = false;
+        _errorMessage = error.toString();
+      });
+    }
+  }
+
+  // ==========================================
+  // START VERIFICATION
+  // ==========================================
+
+  Future<void> _startVerification() async {
+    if (!_canUpdate ||
+        !_isActive ||
+        _isBusy ||
+        _isRunning) {
+      return;
+    }
+
+    final controller = _cameraController;
+
+    if (controller == null ||
+        !controller.value.isInitialized) {
+      return;
+    }
+
+    setState(() {
+      _isBusy = true;
+      _isRunning = true;
+      _result = null;
+      _errorMessage = null;
+
+      _remainingSeconds =
+          LivenessConfig.sessionTimeout.inSeconds;
+
+      _message = 'Look straight at the camera';
+    });
+
+    await _enqueue(() async {
+      try {
+        if (!_canUpdate || !_isActive) {
+          return;
+        }
+
+        await _livenessService.startSession(
+          controller,
+        );
+
+        if (!_canUpdate ||
+            !_isActive ||
+            !_isRunning) {
+
+          await _livenessService.stopSession();
+          return;
+        }
+
+        _startCountdown();
+
+      } catch (error) {
+        _handleError(error.toString());
+
+      } finally {
+        if (_canUpdate) {
+          setState(() {
+            _isBusy = false;
+          });
+        }
+      }
+    });
+  }
+
+  // ==========================================
+  // HANDLE LIVENESS RESULT
+  // ==========================================
+
+  void _handleResult(LivenessResult result) {
+    if (!_canUpdate ||
+        !_isActive ||
+        !_isRunning) {
+      return;
+    }
+
+    final finished =
+        result.isCompleted ||
+            result.isFailed ||
+            result.isExpired;
+
+    if (finished) {
+      _stopCountdown();
+    }
+
+    setState(() {
+      _result = result;
+      _message = result.message;
+
+      if (finished) {
+        _isRunning = false;
+      }
+    });
+  }
+
+  // ==========================================
+  // HANDLE ERRORS
+  // ==========================================
+
+  void _handleError(String message) {
+    if (!_canUpdate || !_isActive) return;
+
+    _stopCountdown();
+
+    setState(() {
+      _isRunning = false;
+      _result = null;
+      _errorMessage = message;
+      _message = 'Verification failed';
+    });
+  }
+
+  // ==========================================
+  // COUNTDOWN TIMER
+  // ==========================================
+
+  void _startCountdown() {
+    _countdownTimer?.cancel();
+
+    _sessionClock
+      ..reset()
+      ..start();
+
+    _countdownTimer = Timer.periodic(
+      const Duration(milliseconds: 250),
+
+          (_) {
+        if (!_canUpdate || !_isRunning) {
+          _stopCountdown();
+          return;
+        }
+
+        final remaining =
+            LivenessConfig.sessionTimeout -
+                _sessionClock.elapsed;
+
+        final seconds =
+        (remaining.inMilliseconds / 1000)
+            .ceil()
+            .clamp(
+          0,
+          LivenessConfig
+              .sessionTimeout.inSeconds,
+        )
+            .toInt();
+
+        if (seconds != _remainingSeconds) {
+          setState(() {
+            _remainingSeconds = seconds;
+          });
+        }
+      },
+    );
+  }
+
+  void _stopCountdown() {
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    _sessionClock.stop();
+  }
+
+  // ==========================================
+  // CANCEL VERIFICATION
+  // ==========================================
+
+  Future<void> _cancelVerification() async {
+    if (!_canUpdate || _isBusy) return;
+
+    _stopCountdown();
+
+    setState(() {
+      _isRunning = false;
+      _isBusy = true;
+      _result = null;
+      _message = 'Verification cancelled';
+    });
+
+    await _enqueue(() async {
+      try {
+        await _livenessService.stopSession();
+
+      } finally {
+        if (_canUpdate) {
+          setState(() {
+            _isBusy = false;
+          });
+        }
+      }
+    });
+  }
+
+  // ==========================================
+  // RELEASE CAMERA
+  // ==========================================
+
+  Future<void> _releaseCamera() async {
+    _stopCountdown();
+
+    final controller = _cameraController;
+
+    _cameraController = null;
+
+    if (_canUpdate) {
+      setState(() {
+        _isRunning = false;
+        _result = null;
+      });
+    }
+
+    try {
+      await _livenessService.stopSession();
+
+    } finally {
+      if (controller != null) {
+        await controller.dispose();
+      }
+    }
+  }
+
+  // ==========================================
+  // APP LIFECYCLE
+  // ==========================================
+
+  @override
+  void didChangeAppLifecycleState(
+      AppLifecycleState state,
+      ) {
+    if (state == AppLifecycleState.resumed) {
+      _isActive = true;
+
+      unawaited(
+        _enqueue(_initializeCamera),
+      );
+
+    } else {
+      _isActive = false;
+
+      _stopCountdown();
+
+      if (_canUpdate) {
+        setState(() {
+          _isRunning = false;
+          _result = null;
+          _message = 'Verification interrupted';
+        });
+      }
+
+      unawaited(
+        _enqueue(_releaseCamera),
+      );
+    }
+  }
+
+  // ==========================================
+  // DISPOSE
+  // ==========================================
+
+  @override
+  void dispose() {
+    _isDisposed = true;
+    _isActive = false;
+    _isRunning = false;
+
+    WidgetsBinding.instance.removeObserver(this);
+
+    _stopCountdown();
+
+    _resultSubscription?.cancel();
+    _errorSubscription?.cancel();
+
+    unawaited(
+      _enqueue(() async {
+        try {
+          await _releaseCamera();
+
+        } finally {
+          await _livenessService.dispose();
+        }
+      }),
+    );
+
+    super.dispose();
+  }
+
+  // ==========================================
+  // MAIN SCREEN
+  // ==========================================
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text(
+          'Liveness Verification',
+        ),
+      ),
+
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+
+          child: Column(
+            crossAxisAlignment:
+            CrossAxisAlignment.stretch,
+
+            children: [
+              const Text(
+                'FALCON BIOMETRICS',
+
+                textAlign: TextAlign.center,
+
+                style: TextStyle(
+                  fontSize: 24,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+
+              const SizedBox(height: 6),
+
+              const Text(
+                'Active Liveness Verification',
+
+                textAlign: TextAlign.center,
+
+                style: TextStyle(
+                  color: Colors.grey,
+                ),
+              ),
+
+              const SizedBox(height: 16),
+
+              LivenessProgress(
+                result: _result,
+                remainingSeconds:
+                _remainingSeconds,
+              ),
+
+              const SizedBox(height: 16),
+
+              SizedBox(
+                height: 340,
+                child: _buildCameraPreview(),
+              ),
+
+              const SizedBox(height: 16),
+
+              _buildChallengeCard(),
+
+              const SizedBox(height: 16),
+
+              if (_errorMessage != null)
+                _buildErrorCard(),
+
+              if (_isCompleted)
+                _buildSuccessCard(),
+
+              const SizedBox(height: 16),
+
+              ElevatedButton.icon(
+                onPressed: _isLoading ||
+                    _isBusy ||
+                    !_isActive ||
+                    _cameraController == null
+                    ? null
+                    : _isRunning
+                    ? _cancelVerification
+                    : _startVerification,
+
+                icon: Icon(
+                  _isRunning
+                      ? Icons.cancel_outlined
+                      : Icons.shield_outlined,
+                ),
+
+                label: Text(
+                  _isRunning
+                      ? 'CANCEL VERIFICATION'
+                      : _isCompleted
+                      ? 'VERIFY AGAIN'
+                      : 'START VERIFICATION',
+                ),
+
+                style: ElevatedButton.styleFrom(
+                  backgroundColor:
+                  const Color(0xFF0F172A),
+
+                  foregroundColor: Colors.white,
+
+                  minimumSize:
+                  const Size(double.infinity, 55),
+                ),
+              ),
+
+              const SizedBox(height: 16),
+
+              const Text(
+                'Development testing only.\n'
+                    'Active challenges are not proof '
+                    'of secure liveness.\n'
+                    'Attendance is not recorded.',
+
+                textAlign: TextAlign.center,
+
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Colors.grey,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ==========================================
+  // CAMERA PREVIEW
+  // ==========================================
+
+  Widget _buildCameraPreview() {
+    if (_isLoading) {
+      return const Center(
+        child: CircularProgressIndicator(),
+      );
+    }
+
+    final controller = _cameraController;
+
+    if (controller == null ||
+        !controller.value.isInitialized) {
+
+      return Center(
+        child: ElevatedButton(
+          onPressed: _isActive && !_isBusy
+              ? () {
+            unawaited(
+              _enqueue(_initializeCamera),
+            );
+          }
+              : null,
+
+          child: const Text('RETRY CAMERA'),
+        ),
+      );
+    }
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(20),
+
+      child: Container(
+        color: Colors.black,
+
+        child: Stack(
+          fit: StackFit.expand,
+
+          children: [
+            Center(
+              child: CameraPreview(controller),
+            ),
+
+            Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter: FaceGuidePainter(
+                    isFaceDetected: _isCompleted,
+                  ),
+                ),
+              ),
+            ),
+
+            Positioned(
+              top: 12,
+              left: 12,
+
+              child: Container(
+                padding:
+                const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+
+                  borderRadius:
+                  BorderRadius.circular(20),
+                ),
+
+                child: Text(
+                  _isCompleted
+                      ? 'COMPLETED'
+                      : _isRunning
+                      ? 'LIVE VERIFICATION'
+                      : 'CAMERA READY',
+
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ==========================================
+  // CHALLENGE CARD
+  // ==========================================
+
+  Widget _buildChallengeCard() {
+    final challenge =
+        _result?.currentChallenge;
+
+    IconData icon = Icons.face;
+
+    if (_isCompleted) {
+      icon = Icons.check_circle;
+
+    } else if (
+    challenge == LivenessChallenge.blink) {
+
+      icon = Icons.visibility;
+
+    } else if (
+    challenge == LivenessChallenge.turnLeft) {
+
+      icon = Icons.turn_left;
+
+    } else if (
+    challenge == LivenessChallenge.turnRight) {
+
+      icon = Icons.turn_right;
+    }
+
+    final color = _isCompleted
+        ? Colors.green
+        : const Color(0xFF2563EB);
+
+    return Container(
+      padding: const EdgeInsets.all(20),
+
+      decoration: BoxDecoration(
+        color: color.withAlpha(15),
+
+        borderRadius:
+        BorderRadius.circular(16),
+
+        border: Border.all(
+          color: color.withAlpha(80),
+        ),
+      ),
+
+      child: Column(
+        children: [
+          Icon(
+            icon,
+            size: 48,
+            color: color,
+          ),
+
+          const SizedBox(height: 12),
+
+          Text(
+            _isCompleted
+                ? 'Challenges Completed'
+                : _isRunning
+                ? challenge?.label ??
+                'Look at the camera'
+                : 'Liveness Verification',
+
+            textAlign: TextAlign.center,
+
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
+          ),
+
+          const SizedBox(height: 8),
+
+          Text(
+            _message,
+            textAlign: TextAlign.center,
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ==========================================
+  // ERROR CARD
+  // ==========================================
+
+  Widget _buildErrorCard() {
+    return Card(
+      color: Colors.red.shade50,
+
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+
+        child: Row(
+          children: [
+            const Icon(
+              Icons.error_outline,
+              color: Colors.red,
+            ),
+
+            const SizedBox(width: 12),
+
+            Expanded(
+              child: Text(
+                _errorMessage ?? '',
+
+                style: const TextStyle(
+                  color: Colors.red,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ==========================================
+  // SUCCESS CARD
+  // ==========================================
+
+  Widget _buildSuccessCard() {
+    return Card(
+      color: Colors.green.shade50,
+
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+
+        child: Column(
+          children: [
+            const Icon(
+              Icons.verified_outlined,
+              color: Colors.green,
+              size: 60,
+            ),
+
+            const SizedBox(height: 12),
+
+            const Text(
+              'Active Challenges Passed',
+
+              style: TextStyle(
+                fontSize: 22,
+                color: Colors.green,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+
+            const SizedBox(height: 12),
+
+            Text(
+              'Completed: '
+                  '${_result?.completedChallenges}'
+                  ' / '
+                  '${_result?.totalChallenges}',
+            ),
+
+            const SizedBox(height: 8),
+
+            const Text(
+              'Anti-spoofing: Not verified',
+            ),
+
+            const Text(
+              'Attendance: Not recorded',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\liveness\services\liveness_camera_service.dart
+========================================
+
+import 'dart:async';
+
+import 'package:camera/camera.dart';
+import 'package:falcon_biometrics/features/liveness/config/liveness_config.dart';
+import 'package:falcon_biometrics/features/liveness/widgets/liveness_progress.dart';
+
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+
+
+import '../models/liveness_result.dart';
+
+import 'liveness_frame_service.dart';
+
+import 'liveness_service.dart';
+
+class LivenessCameraService {
+
+  final LivenessFrameService _frameService =
+  LivenessFrameService();
+
+  final LivenessService _livenessService =
+  LivenessService();
+
+  final FaceDetector _faceDetector =
+  FaceDetector(
+
+    options: FaceDetectorOptions(
+
+      performanceMode: FaceDetectorMode.fast,
+
+      enableClassification: true,
+
+      enableTracking: true,
+
+      enableLandmarks: true,
+
+      minFaceSize: 0.10,
+    ),
+  );
+
+  final StreamController<LivenessResult>
+  _resultController =
+  StreamController<LivenessResult>.broadcast();
+
+  final StreamController<String>
+  _errorController =
+  StreamController<String>.broadcast();
+
+  final Stopwatch _frameClock = Stopwatch();
+
+  CameraController? _cameraController;
+
+  Future<void>? _frameTask;
+
+  Future<void> _operation = Future.value();
+
+  Timer? _sessionTimer;
+
+  Duration? _lastProcessedFrame;
+
+  bool _isRunning = false;
+
+  bool _isProcessing = false;
+
+  bool _isDisposed = false;
+
+  int _generation = 0;
+
+  // ==========================================
+  // PUBLIC GETTERS
+  // ==========================================
+
+  Stream<LivenessResult> get results =>
+      _resultController.stream;
+
+  Stream<String> get errors =>
+      _errorController.stream;
+
+  bool get isRunning => _isRunning;
+
+  bool get isProcessing => _isProcessing;
+
+  // ==========================================
+  // SERIALIZE CAMERA OPERATIONS
+  // ==========================================
+
+  Future<void> _enqueue(
+      Future<void> Function() action,
+      ) {
+
+    final next = _operation.then(
+          (_) => action(),
+    );
+
+    _operation = next.then<void>(
+
+          (_) {},
+
+      onError: (Object error, StackTrace stack) {},
+    );
+
+    return next;
+  }
+
+  // ==========================================
+  // START LIVENESS SESSION
+  // ==========================================
+
+  Future<void> startSession(
+      CameraController controller,
+      ) {
+
+    return _enqueue(() async {
+
+      if (_isDisposed) {
+
+        throw StateError(
+          'Liveness camera service disposed',
+        );
+      }
+
+      if (!controller.value.isInitialized) {
+
+        throw StateError(
+          'Camera is not initialized',
+        );
+      }
+
+      await _stopInternal();
+
+      if (controller.value.isStreamingImages) {
+
+        throw StateError(
+          'Camera already has an active image stream',
+        );
+      }
+
+      _cameraController = controller;
+
+      _generation++;
+
+      final generation = _generation;
+
+      _isRunning = true;
+
+      _lastProcessedFrame = null;
+
+      _frameClock
+        ..reset()
+        ..start();
+
+      final initialResult =
+      _livenessService.startSession();
+
+      _publishResult(initialResult);
+
+      try {
+
+        await controller.startImageStream(
+
+              (CameraImage image) {
+
+            _handleFrame(
+              image,
+              generation,
+            );
+          },
+        );
+
+        _sessionTimer = Timer(
+
+          LivenessConfig.sessionTimeout,
+
+              () {
+
+            if (!_isCurrent(generation)) {
+              return;
+            }
+
+            final result =
+            _livenessService.expireSession();
+
+            _finishSession(
+              result,
+              generation,
+            );
+          },
+        );
+
+      } catch (error) {
+
+        await _stopInternal();
+
+        rethrow;
+      }
+    });
+  }
+
+  // ==========================================
+  // HANDLE CAMERA FRAME
+  // ==========================================
+
+  void _handleFrame(
+
+      CameraImage image,
+
+      int generation,
+
+      ) {
+
+    if (!_isCurrent(generation) ||
+        _isProcessing) {
+
+      return;
+    }
+
+    final elapsed = _frameClock.elapsed;
+
+    final previousFrame = _lastProcessedFrame;
+
+    if (previousFrame != null &&
+
+        elapsed - previousFrame <
+            LivenessConfig.minimumFrameInterval) {
+
+      return;
+    }
+
+    _lastProcessedFrame = elapsed;
+
+    _isProcessing = true;
+
+    _frameTask = _processFrame(
+      image,
+      generation,
+    );
+  }
+
+  // ==========================================
+  // PROCESS FACE DETECTION
+  // ==========================================
+
+  Future<void> _processFrame(
+
+      CameraImage image,
+
+      int generation,
+
+      ) async {
+
+    try {
+
+      final controller = _cameraController;
+
+      if (controller == null ||
+          !_isCurrent(generation)) {
+
+        return;
+      }
+
+      final inputImage =
+      _frameService.convertImage(
+
+        image: image,
+
+        controller: controller,
+      );
+
+      if (inputImage == null) {
+
+        _finishWithError(
+
+          'Unsupported camera image format',
+
+          generation,
+        );
+
+        return;
+      }
+
+      final faces =
+      await _faceDetector.processImage(
+        inputImage,
+      );
+
+      if (!_isCurrent(generation)) {
+        return;
+      }
+
+      final result =
+      _livenessService.processFaces(faces);
+
+      if (result.isCompleted ||
+          result.isFailed ||
+          result.isExpired) {
+
+        _finishSession(
+          result,
+          generation,
+        );
+
+      } else {
+
+        _publishResult(result);
+      }
+
+    } catch (error) {
+
+      if (_isCurrent(generation)) {
+
+        _finishWithError(
+
+          'Liveness frame processing failed',
+
+          generation,
+        );
+      }
+
+    } finally {
+
+      _isProcessing = false;
+    }
+  }
+
+  // ==========================================
+  // COMPLETE OR FAIL SESSION
+  // ==========================================
+
+  void _finishSession(
+
+      LivenessResult result,
+
+      int generation,
+
+      ) {
+
+    if (!_isCurrent(generation)) {
+      return;
+    }
+
+    _isRunning = false;
+
+    _sessionTimer?.cancel();
+
+    _publishResult(result);
+
+    _scheduleStop(generation);
+  }
+
+  void _finishWithError(
+
+      String message,
+
+      int generation,
+
+      ) {
+
+    if (!_isCurrent(generation)) {
+      return;
+    }
+
+    _isRunning = false;
+
+    _sessionTimer?.cancel();
+
+    if (!_errorController.isClosed) {
+
+      _errorController.add(message);
+    }
+
+    _scheduleStop(generation);
+  }
+
+  void _scheduleStop(int generation) {
+
+    unawaited(
+
+      _enqueue(() async {
+
+        if (generation == _generation) {
+
+          await _stopInternal();
+        }
+
+      }).catchError((Object error) {
+
+        if (!_errorController.isClosed) {
+
+          _errorController.add(
+            'Unable to stop camera stream',
+          );
+        }
+      }),
+    );
+  }
+
+  // ==========================================
+  // VALIDATE CURRENT SESSION
+  // ==========================================
+
+  bool _isCurrent(int generation) {
+
+    return !_isDisposed &&
+
+        _isRunning &&
+
+        generation == _generation;
+  }
+
+  void _publishResult(
+      LivenessResult result,
+      ) {
+
+    if (!_isDisposed &&
+        !_resultController.isClosed) {
+
+      _resultController.add(result);
+    }
+  }
+
+  // ==========================================
+  // STOP SESSION
+  // ==========================================
+
+  Future<void> stopSession() {
+
+    return _enqueue(_stopInternal);
+  }
+
+  Future<void> _stopInternal() async {
+
+    _isRunning = false;
+
+    _generation++;
+
+    _sessionTimer?.cancel();
+
+    _sessionTimer = null;
+
+    _frameClock.stop();
+
+    final controller = _cameraController;
+
+    try {
+
+      if (controller != null &&
+          controller.value.isInitialized &&
+          controller.value.isStreamingImages) {
+
+        await controller.stopImageStream();
+      }
+
+    } finally {
+
+      await _frameTask;
+
+      _frameTask = null;
+
+      _cameraController = null;
+
+      _isProcessing = false;
+
+      _lastProcessedFrame = null;
+
+      _livenessService.reset();
+    }
+  }
+
+  // ==========================================
+  // DISPOSE
+  // ==========================================
+
+  Future<void> dispose() {
+
+    return _enqueue(() async {
+
+      if (_isDisposed) return;
+
+      _isDisposed = true;
+
+      try {
+
+        await _stopInternal();
+
+      } finally {
+
+        try {
+
+          await _faceDetector.close();
+
+        } finally {
+
+          await _resultController.close();
+
+          await _errorController.close();
+        }
+      }
+    });
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\liveness\services\liveness_frame_service.dart
+========================================
+
+import 'dart:io';
+import 'dart:ui';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
+
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+
+class LivenessFrameService {
+
+  static const Map<DeviceOrientation, int>
+  _orientations = {
+
+    DeviceOrientation.portraitUp: 0,
+
+    DeviceOrientation.landscapeLeft: 90,
+
+    DeviceOrientation.portraitDown: 180,
+
+    DeviceOrientation.landscapeRight: 270,
+  };
+
+  // ==========================================
+  // CONVERT CAMERA IMAGE
+  // ==========================================
+
+  InputImage? convertImage({
+
+    required CameraImage image,
+
+    required CameraController controller,
+
+  }) {
+
+    final camera = controller.description;
+
+    final sensorOrientation =
+        camera.sensorOrientation;
+
+    InputImageRotation? rotation;
+
+    // ==========================================
+    // IOS ROTATION
+    // ==========================================
+
+    if (Platform.isIOS) {
+
+      rotation =
+          InputImageRotationValue.fromRawValue(
+            sensorOrientation,
+          );
+
+      // ==========================================
+      // ANDROID ROTATION
+      // ==========================================
+
+    } else if (Platform.isAndroid) {
+
+      int? rotationCompensation =
+      _orientations[
+      controller.value.deviceOrientation
+      ];
+
+      if (rotationCompensation == null) {
+        return null;
+      }
+
+      if (camera.lensDirection ==
+          CameraLensDirection.front) {
+
+        rotationCompensation =
+
+            (sensorOrientation +
+                rotationCompensation) % 360;
+
+      } else {
+
+        rotationCompensation =
+
+            (sensorOrientation -
+                rotationCompensation +
+                360) % 360;
+      }
+
+      rotation =
+          InputImageRotationValue.fromRawValue(
+            rotationCompensation,
+          );
+
+    } else {
+
+      return null;
+    }
+
+    if (rotation == null) {
+      return null;
+    }
+
+    // ==========================================
+    // VALIDATE IMAGE FORMAT
+    // ==========================================
+
+    final format =
+    InputImageFormatValue.fromRawValue(
+      image.format.raw,
+    );
+
+    if (format == null) {
+      return null;
+    }
+
+    if (Platform.isAndroid &&
+        format != InputImageFormat.nv21) {
+
+      return null;
+    }
+
+    if (Platform.isIOS &&
+        format != InputImageFormat.bgra8888) {
+
+      return null;
+    }
+
+    // NV21 and BGRA8888 require one plane
+    // for this conversion implementation.
+
+    if (image.planes.length != 1) {
+      return null;
+    }
+
+    final plane = image.planes.first;
+
+    // ==========================================
+    // CREATE ML KIT INPUT IMAGE
+    // ==========================================
+
+    return InputImage.fromBytes(
+
+      bytes: plane.bytes,
+
+      metadata: InputImageMetadata(
+
+        size: Size(
+
+          image.width.toDouble(),
+
+          image.height.toDouble(),
+        ),
+
+        rotation: rotation,
+
+        format: format,
+
+        bytesPerRow: plane.bytesPerRow,
+      ),
+    );
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\liveness\services\liveness_service.dart
+========================================
+
+import 'dart:math';
+
+import 'package:falcon_biometrics/features/liveness/config/liveness_config.dart';
+import 'package:falcon_biometrics/features/liveness/widgets/liveness_progress.dart';
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+
+
+import '../models/liveness_challenge.dart';
+import '../models/liveness_result.dart';
+
+class LivenessService {
+
+  final Random _random = Random.secure();
+
+  final Stopwatch _clock = Stopwatch();
+
+  List<LivenessChallenge> _challenges = [];
+
+  int _currentIndex = 0;
+
+  int _stableFrames = 0;
+
+  int _movementStage = 0;
+
+  int? _trackingId;
+
+  Duration _challengeStartedAt = Duration.zero;
+
+  Duration? _lastFrameAt;
+
+  LivenessStatus _status =
+      LivenessStatus.waiting;
+
+  // ==========================================
+  // CURRENT CHALLENGE
+  // ==========================================
+
+  LivenessChallenge? get currentChallenge {
+
+    if (_currentIndex >= _challenges.length) {
+      return null;
+    }
+
+    return _challenges[_currentIndex];
+  }
+
+  List<LivenessChallenge> get challenges =>
+      List.unmodifiable(_challenges);
+
+  // ==========================================
+  // START NEW SESSION
+  // ==========================================
+
+  LivenessResult startSession() {
+
+    final availableChallenges =
+    List<LivenessChallenge>.from(
+      LivenessChallenge.values,
+    );
+
+    availableChallenges.shuffle(_random);
+
+    _challenges = availableChallenges
+        .take(LivenessConfig.requiredChallenges)
+        .toList();
+
+    _currentIndex = 0;
+
+    _trackingId = null;
+
+    _lastFrameAt = null;
+
+    _clock
+      ..reset()
+      ..start();
+
+    _challengeStartedAt = Duration.zero;
+
+    _resetMovement();
+
+    _status = LivenessStatus.inProgress;
+
+    return _buildResult(
+      'Look straight at the camera',
+    );
+  }
+  String _getChallengeInstruction(
+      LivenessChallenge challenge,
+      ) {
+    if (_movementStage == 0) {
+      return 'Look straight at the camera';
+    }
+
+    if (challenge == LivenessChallenge.blink) {
+      return _movementStage == 1
+          ? 'Close both eyes'
+          : 'Open both eyes again';
+    }
+
+    if (_movementStage == 2) {
+      return 'Return your head to the front';
+    }
+
+    return challenge.label;
+  }
+  // ==========================================
+  // PROCESS DETECTED FACES
+  // ==========================================
+
+  LivenessResult processFaces(
+      List<Face> faces,
+      ) {
+
+    if (_status != LivenessStatus.inProgress) {
+
+      return _buildResult(
+        'Liveness session is not active',
+      );
+    }
+
+    final elapsed = _clock.elapsed;
+
+    if (elapsed >= LivenessConfig.sessionTimeout ||
+        elapsed - _challengeStartedAt >=
+            LivenessConfig.challengeTimeout) {
+
+      return expireSession();
+    }
+
+    // Require exactly one face.
+
+    if (faces.length != 1) {
+
+      if (_trackingId != null || faces.length > 1) {
+
+        return _fail(
+          'Face continuity lost. Start again.',
+        );
+      }
+
+      return _buildResult(
+        'Position one face inside the guide',
+      );
+    }
+
+    final face = faces.first;
+
+    if (face.boundingBox.width <
+        LivenessConfig.minimumFaceSize ||
+        face.boundingBox.height <
+            LivenessConfig.minimumFaceSize) {
+
+      _resetMovement();
+
+      return _buildResult(
+        'Move closer to the camera',
+      );
+    }
+
+    // Maintain the same tracked face.
+
+    final trackingId = face.trackingId;
+
+    if (trackingId == null) {
+
+      return _fail(
+        'Unable to track face. Start again.',
+      );
+    }
+
+    if (_trackingId == null) {
+
+      _trackingId = trackingId;
+
+    } else if (_trackingId != trackingId) {
+
+      return _fail(
+        'Face tracking changed. Start again.',
+      );
+    }
+
+    // Prevent rapid duplicate frame counting.
+
+    final previousFrame = _lastFrameAt;
+
+    if (previousFrame != null) {
+
+      final gap = elapsed - previousFrame;
+
+      if (gap > LivenessConfig.maximumFrameGap) {
+        _resetMovement();
+      }
+
+      if (gap < LivenessConfig.minimumFrameInterval) {
+
+        return _buildResult(
+          currentChallenge?.label ?? '',
+        );
+      }
+    }
+
+    _lastFrameAt = elapsed;
+
+    final challenge = currentChallenge;
+
+    if (challenge == null) {
+      return _completeSession();
+    }
+
+    bool passed = false;
+
+    switch (challenge) {
+
+      case LivenessChallenge.blink:
+
+        passed = _validateBlink(face);
+
+        break;
+
+      case LivenessChallenge.turnLeft:
+
+        passed = _validateHeadTurn(
+          face,
+          turnLeft: true,
+        );
+
+        break;
+
+      case LivenessChallenge.turnRight:
+
+        passed = _validateHeadTurn(
+          face,
+          turnLeft: false,
+        );
+
+        break;
+    }
+
+    if (passed) {
+
+      return _completeChallenge();
+    }
+
+    return _buildResult(
+      _getChallengeInstruction(challenge),
+    );
+  }
+
+  // ==========================================
+  // BLINK VALIDATION
+  // OPEN -> CLOSED -> OPEN
+  // ==========================================
+
+  bool _validateBlink(Face face) {
+
+    final leftEye =
+        face.leftEyeOpenProbability;
+
+    final rightEye =
+        face.rightEyeOpenProbability;
+
+    final yaw = face.headEulerAngleY;
+
+    if (leftEye == null ||
+        rightEye == null ||
+        yaw == null ||
+        yaw.abs() >
+            LivenessConfig.frontYawThreshold) {
+
+      _resetMovement();
+
+      return false;
+    }
+
+    final bothOpen =
+
+        leftEye >=
+            LivenessConfig.eyeOpenThreshold &&
+
+            rightEye >=
+                LivenessConfig.eyeOpenThreshold;
+
+    final bothClosed =
+
+        leftEye <=
+            LivenessConfig.eyeClosedThreshold &&
+
+            rightEye <=
+                LivenessConfig.eyeClosedThreshold;
+
+    // Stage 0: Initially open eyes.
+
+    if (_movementStage == 0) {
+
+      if (_holdCondition(bothOpen)) {
+
+        _movementStage = 1;
+
+        _stableFrames = 0;
+      }
+
+      return false;
+    }
+
+    // Stage 1: Close both eyes.
+
+    if (_movementStage == 1) {
+
+      if (bothClosed) {
+
+        _movementStage = 2;
+
+        _stableFrames = 0;
+      }
+
+      return false;
+    }
+
+    // Stage 2: Open both eyes again.
+
+    return _holdCondition(bothOpen);
+  }
+
+  // ==========================================
+  // HEAD TURN VALIDATION
+  // FRONT -> SIDE -> FRONT
+  // ==========================================
+
+  bool _validateHeadTurn(
+
+      Face face, {
+
+        required bool turnLeft,
+
+      }) {
+
+    final yaw = face.headEulerAngleY;
+
+    if (yaw == null) {
+
+      _resetMovement();
+
+      return false;
+    }
+
+    final isFront = yaw.abs() <=
+        LivenessConfig.frontYawThreshold;
+
+    // Direction convention follows enrollment.
+    // Verify on the actual front camera.
+
+    final isTurned = turnLeft
+
+        ? yaw >=
+        LivenessConfig.headTurnThreshold
+
+        : yaw <=
+        -LivenessConfig.headTurnThreshold;
+
+    if (_movementStage == 0) {
+
+      if (_holdCondition(isFront)) {
+
+        _movementStage = 1;
+
+        _stableFrames = 0;
+      }
+
+      return false;
+    }
+
+    if (_movementStage == 1) {
+
+      if (_holdCondition(isTurned)) {
+
+        _movementStage = 2;
+
+        _stableFrames = 0;
+      }
+
+      return false;
+    }
+
+    return _holdCondition(isFront);
+  }
+
+  // ==========================================
+  // STABLE FRAME VALIDATION
+  // ==========================================
+
+  bool _holdCondition(bool condition) {
+
+    if (!condition) {
+
+      _stableFrames = 0;
+
+      return false;
+    }
+
+    _stableFrames++;
+
+    return _stableFrames >=
+        LivenessConfig.requiredStableFrames;
+  }
+
+  // ==========================================
+  // COMPLETE CURRENT CHALLENGE
+  // ==========================================
+
+  LivenessResult _completeChallenge() {
+
+    _currentIndex++;
+
+    _resetMovement();
+
+    if (_currentIndex >= _challenges.length) {
+
+      return _completeSession();
+    }
+
+    _challengeStartedAt = _clock.elapsed;
+
+    return _buildResult(
+      'Look straight for the next challenge',
+    );
+  }
+
+  LivenessResult _completeSession() {
+
+    _status = LivenessStatus.completed;
+
+    _clock.stop();
+
+    return _buildResult(
+      'Active liveness challenges completed',
+    );
+  }
+
+  LivenessResult expireSession() {
+
+    _status = LivenessStatus.expired;
+
+    _clock.stop();
+
+    return _buildResult(
+      'Liveness session expired. Start again.',
+    );
+  }
+
+  LivenessResult _fail(String message) {
+
+    _status = LivenessStatus.failed;
+
+    _clock.stop();
+
+    return _buildResult(message);
+  }
+
+  // ==========================================
+  // RESET
+  // ==========================================
+
+  void _resetMovement() {
+
+    _movementStage = 0;
+
+    _stableFrames = 0;
+  }
+
+  void reset() {
+
+    _clock
+      ..stop()
+      ..reset();
+
+    _challenges = [];
+
+    _currentIndex = 0;
+
+    _trackingId = null;
+
+    _lastFrameAt = null;
+
+    _resetMovement();
+
+    _status = LivenessStatus.waiting;
+  }
+
+  // ==========================================
+  // BUILD RESULT
+  // ==========================================
+
+  LivenessResult _buildResult(
+      String message,
+      ) {
+
+    return LivenessResult(
+
+      status: _status,
+
+      currentChallenge: currentChallenge,
+
+      completedChallenges: _currentIndex,
+
+      totalChallenges: _challenges.length,
+
+      message: message,
+    );
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\liveness\widgets\liveness_progress.dart
+========================================
+
+import 'package:flutter/material.dart';
+
+import '../models/liveness_result.dart';
+
+class LivenessProgress extends StatelessWidget {
+  final LivenessResult? result;
+
+  final int remainingSeconds;
+
+  const LivenessProgress({
+    super.key,
+    required this.result,
+    required this.remainingSeconds,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final completed = result?.completedChallenges ?? 0;
+
+    final total = result?.totalChallenges ?? 2;
+
+    final progress = result?.progress ?? 0.0;
+
+    final isCompleted = result?.isCompleted ?? false;
+
+    final color = isCompleted
+        ? Colors.green
+        : const Color(0xFF2563EB);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+
+        child: Column(
+          crossAxisAlignment:
+          CrossAxisAlignment.start,
+
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Challenges: $completed / $total',
+
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+
+                Icon(
+                  Icons.timer_outlined,
+                  color: color,
+                ),
+
+                const SizedBox(width: 5),
+
+                Text(
+                  '${remainingSeconds}s',
+
+                  style: TextStyle(
+                    color: remainingSeconds <= 5
+                        ? Colors.red
+                        : color,
+
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ],
+            ),
+
+            const SizedBox(height: 14),
+
+            LinearProgressIndicator(
+              value: progress,
+              minHeight: 8,
+              color: color,
+
+              borderRadius:
+              BorderRadius.circular(8),
+            ),
+
+            const SizedBox(height: 10),
+
+            Text(
+              isCompleted
+                  ? 'All challenges completed'
+                  : '${(progress * 100).toInt()}% completed',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\biometric_verification\config\verification_config.dart
+========================================
+class VerificationConfig {
+  VerificationConfig._();
+
+  static const int minimumFaceSize = 70;
+
+  static const int requiredChallenges = 2;
+
+  static const Duration challengeTimeout =
+  Duration(seconds: 10);
+
+  static const Duration sessionTimeout =
+  Duration(seconds: 45);
+
+  static const double passiveLivenessThreshold = 0.90;
+
+  static const bool requirePassiveLiveness = true;
+
+  static const bool requireActiveLiveness = true;
+
+  static const bool requireFinalPassiveCheck = true;
+}
+
+========================================
+E:\falconBiometrics\lib\features\biometric_verification\enums\verification_stage.dart
+========================================
+enum VerificationStage {
+  idle,
+  detectingFace,
+  passiveLiveness,
+  activeLiveness,
+  finalPassiveLiveness,
+  recognizingEmployee,
+  verified,
+  failed,
+  cancelled,
+}
+
+extension VerificationStageExtension on VerificationStage {
+  String get label {
+    switch (this) {
+      case VerificationStage.idle:
+        return 'Ready for verification';
+
+      case VerificationStage.detectingFace:
+        return 'Detecting face';
+
+      case VerificationStage.passiveLiveness:
+        return 'Checking face authenticity';
+
+      case VerificationStage.activeLiveness:
+        return 'Complete the movement challenge';
+
+      case VerificationStage.finalPassiveLiveness:
+        return 'Final liveness verification';
+
+      case VerificationStage.recognizingEmployee:
+        return 'Identifying employee';
+
+      case VerificationStage.verified:
+        return 'Employee verified';
+
+      case VerificationStage.failed:
+        return 'Verification failed';
+
+      case VerificationStage.cancelled:
+        return 'Verification cancelled';
+    }
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\biometric_verification\models\biometric_verification_result.dart
+========================================
+import '../../face_recognition/models/central_recognition_result.dart';
+import '../enums/verification_stage.dart';
+
+class BiometricVerificationResult {
+  final bool isVerified;
+
+  final bool passiveLivenessPassed;
+  final bool activeLivenessPassed;
+  final bool finalPassiveLivenessPassed;
+
+  final double? initialLiveScore;
+  final double? finalLiveScore;
+
+  final CentralRecognitionResult? recognitionResult;
+
+  final VerificationStage stage;
+
+  final String message;
+
+  final int processingTimeMs;
+
+  final DateTime completedAt;
+
+  const BiometricVerificationResult({
+    required this.isVerified,
+    required this.passiveLivenessPassed,
+    required this.activeLivenessPassed,
+    required this.finalPassiveLivenessPassed,
+    this.initialLiveScore,
+    this.finalLiveScore,
+    this.recognitionResult,
+    required this.stage,
+    required this.message,
+    required this.processingTimeMs,
+    required this.completedAt,
+  });
+}
+
+========================================
+E:\falconBiometrics\lib\features\biometric_verification\models\verification_capture.dart
+========================================
+import 'dart:ui';
+
+class VerificationCapture {
+  final String imagePath;
+
+  final Rect boundingBox;
+
+  final DateTime capturedAt;
+
+  const VerificationCapture({
+    required this.imagePath,
+    required this.boundingBox,
+    required this.capturedAt,
+  });
+}
+
+========================================
+E:\falconBiometrics\lib\features\biometric_verification\screens\biometric_verification_screen.dart
+========================================
+
+========================================
+E:\falconBiometrics\lib\features\biometric_verification\services\biometric_verification_service.dart
+========================================
+import '../../anti_spoofing/models/anti_spoofing_result.dart';
+import '../../face_recognition/models/central_recognition_result.dart';
+
+import '../config/verification_config.dart';
+import '../enums/verification_stage.dart';
+import '../models/biometric_verification_result.dart';
+import 'dart:async';
+class BiometricVerificationService {
+  bool _isProcessing = false;
+
+  int _generation = 0;
+
+  bool get isProcessing => _isProcessing;
+
+  void cancel() {
+    _generation++;
+  }
+
+  Future<BiometricVerificationResult> verify({
+    required Future<bool> Function() detectFace,
+
+    required Future<AntiSpoofingResult> Function()
+    checkPassiveLiveness,
+
+    required Future<bool> Function()
+    performActiveLiveness,
+
+    required Future<AntiSpoofingResult> Function()
+    checkFinalPassiveLiveness,
+
+    required Future<CentralRecognitionResult> Function()
+    recognizeEmployee,
+
+    required void Function(VerificationStage)
+    onStageChanged,
+  }) async {
+    if (_isProcessing) {
+      throw StateError(
+        'Verification is already running',
+      );
+    }
+
+    _isProcessing = true;
+
+    final generation = ++_generation;
+
+    final stopwatch = Stopwatch()..start();
+
+    bool passivePassed = false;
+    bool activePassed = false;
+    bool finalPassivePassed = false;
+
+    double? initialScore;
+    double? finalScore;
+
+    CentralRecognitionResult? recognition;
+
+    void ensureSessionValid() {
+      if (generation != _generation) {
+        throw StateError(
+          'Verification cancelled',
+        );
+      }
+
+      if (stopwatch.elapsed >=
+          VerificationConfig.sessionTimeout) {
+        throw TimeoutException(
+          'Verification session expired',
+        );
+      }
+    }
+
+    BiometricVerificationResult finish({
+      required bool verified,
+      required VerificationStage stage,
+      required String message,
+    }) {
+      onStageChanged(stage);
+
+      return BiometricVerificationResult(
+        isVerified: verified,
+        passiveLivenessPassed: passivePassed,
+        activeLivenessPassed: activePassed,
+        finalPassiveLivenessPassed: finalPassivePassed,
+        initialLiveScore: initialScore,
+        finalLiveScore: finalScore,
+        recognitionResult: recognition,
+        stage: stage,
+        message: message,
+        processingTimeMs: stopwatch.elapsedMilliseconds,
+        completedAt: DateTime.now().toUtc(),
+      );
+    }
+
+    try {
+      ensureSessionValid();
+
+      // STEP 1: Face detection
+
+      onStageChanged(
+        VerificationStage.detectingFace,
+      );
+
+      final faceDetected = await detectFace();
+
+      ensureSessionValid();
+
+      if (!faceDetected) {
+        return finish(
+          verified: false,
+          stage: VerificationStage.failed,
+          message: 'Exactly one valid face is required',
+        );
+      }
+
+      // STEP 2: Initial passive liveness
+
+      onStageChanged(
+        VerificationStage.passiveLiveness,
+      );
+
+      final passiveResult =
+      await checkPassiveLiveness();
+
+      ensureSessionValid();
+
+      initialScore = passiveResult.liveScore;
+
+      passivePassed =
+          passiveResult.isLive &&
+              initialScore.isFinite &&
+              initialScore >=
+                  VerificationConfig.passiveLivenessThreshold;
+
+      if (!passivePassed) {
+        return finish(
+          verified: false,
+          stage: VerificationStage.failed,
+          message: 'Initial liveness verification failed',
+        );
+      }
+
+      // STEP 3: Active liveness
+
+      onStageChanged(
+        VerificationStage.activeLiveness,
+      );
+
+      activePassed =
+      await performActiveLiveness();
+
+      ensureSessionValid();
+
+      if (!activePassed) {
+        return finish(
+          verified: false,
+          stage: VerificationStage.failed,
+          message: 'Movement challenge failed',
+        );
+      }
+
+      // STEP 4: Final passive liveness
+
+      onStageChanged(
+        VerificationStage.finalPassiveLiveness,
+      );
+
+      final finalPassiveResult =
+      await checkFinalPassiveLiveness();
+
+      ensureSessionValid();
+
+      finalScore = finalPassiveResult.liveScore;
+
+      finalPassivePassed =
+          finalPassiveResult.isLive &&
+              finalScore.isFinite &&
+              finalScore >=
+                  VerificationConfig.passiveLivenessThreshold;
+
+      if (!finalPassivePassed) {
+        return finish(
+          verified: false,
+          stage: VerificationStage.failed,
+          message: 'Final liveness verification failed',
+        );
+      }
+
+      // STEP 5: Central recognition
+
+      onStageChanged(
+        VerificationStage.recognizingEmployee,
+      );
+
+      recognition = await recognizeEmployee();
+
+      ensureSessionValid();
+
+      if (!recognition.recognized ||
+          recognition.employeeId == null) {
+        return finish(
+          verified: false,
+          stage: VerificationStage.failed,
+          message: 'Employee could not be identified',
+        );
+      }
+
+      // STEP 6: Verification completed
+
+      return finish(
+        verified: true,
+        stage: VerificationStage.verified,
+        message: 'Biometric verification successful',
+      );
+
+    } catch (error) {
+      final cancelled =
+          generation != _generation;
+
+      return finish(
+        verified: false,
+        stage: cancelled
+            ? VerificationStage.cancelled
+            : VerificationStage.failed,
+        message: cancelled
+            ? 'Verification cancelled'
+            : error is TimeoutException
+            ? 'Verification session expired'
+            : 'Unable to complete verification',
+      );
+
+    } finally {
+      stopwatch.stop();
+
+      _isProcessing = false;
+    }
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\biometric_verification\services\verification_camera_service.dart
+========================================
+import 'dart:io';
+
+import 'package:camera/camera.dart';
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+
+import '../config/verification_config.dart';
+import '../models/verification_capture.dart';
+
+class VerificationCameraService {
+  final FaceDetector _faceDetector = FaceDetector(
+    options: FaceDetectorOptions(
+      performanceMode: FaceDetectorMode.fast,
+      enableLandmarks: true,
+      minFaceSize: 0.15,
+    ),
+  );
+
+  final Set<String> _temporaryImages = {};
+
+  bool _isCapturing = false;
+  bool _disposed = false;
+
+  Future<VerificationCapture> captureFace({
+    required CameraController controller,
+  }) async {
+    if (_disposed) {
+      throw StateError('Camera service disposed');
+    }
+
+    if (_isCapturing) {
+      throw StateError('Capture already running');
+    }
+
+    if (!controller.value.isInitialized) {
+      throw StateError('Camera is not initialized');
+    }
+
+    if (controller.value.isStreamingImages) {
+      throw StateError(
+        'Stop image streaming before capturing',
+      );
+    }
+
+    _isCapturing = true;
+
+    XFile? image;
+
+    try {
+      image = await controller.takePicture();
+
+      _temporaryImages.add(image.path);
+
+      final inputImage = InputImage.fromFilePath(
+        image.path,
+      );
+
+      final faces = await _faceDetector.processImage(
+        inputImage,
+      );
+
+      if (faces.length != 1) {
+        throw StateError(
+          'Exactly one face must be visible',
+        );
+      }
+
+      final face = faces.first;
+
+      if (face.boundingBox.width <
+          VerificationConfig.minimumFaceSize ||
+          face.boundingBox.height <
+              VerificationConfig.minimumFaceSize) {
+        throw StateError(
+          'Move closer to the camera',
+        );
+      }
+
+      return VerificationCapture(
+        imagePath: image.path,
+        boundingBox: face.boundingBox,
+        capturedAt: DateTime.now().toUtc(),
+      );
+
+    } catch (error) {
+      if (image != null) {
+        await deleteCapture(image.path);
+      }
+
+      rethrow;
+
+    } finally {
+      _isCapturing = false;
+    }
+  }
+
+  Future<void> deleteCapture(String imagePath) async {
+    try {
+      final file = File(imagePath);
+
+      if (await file.exists()) {
+        await file.delete();
+      }
+
+      _temporaryImages.remove(imagePath);
+
+    } catch (_) {
+      // Retain path for another cleanup attempt.
+    }
+  }
+
+  Future<void> clearCaptures() async {
+    final paths = List<String>.from(
+      _temporaryImages,
+    );
+
+    for (final path in paths) {
+      await deleteCapture(path);
+    }
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) return;
+
+    _disposed = true;
+
+    try {
+      await clearCaptures();
+    } finally {
+      await _faceDetector.close();
+    }
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\anti_spoofing\config\anti_spoofing_config.dart
+========================================
+
+class AntiSpoofingConfig {
+
+  AntiSpoofingConfig._();
+
+  // Model configuration
+
+  static const String modelPath =
+      'assets/models/minifasnet_v2.tflite';
+
+  static const int interpreterThreads = 2;
+
+  // Input configuration
+
+  static const int inputWidth = 80;
+
+  static const int inputHeight = 80;
+
+  static const int inputChannels = 3;
+
+  static const double cropScale = 2.7;
+
+  // Output configuration
+
+  static const int outputClasses = 3;
+
+  static const int liveClassIndex = 1;
+
+  static const int minimumFaceSize = 70;
+
+  // Provisional testing threshold
+
+  static const double liveThreshold = 0.90;
+
+  static const double probabilityTolerance = 0.001;
+}
+
+========================================
+E:\falconBiometrics\lib\features\anti_spoofing\models\anti_spoofing_result.dart
+========================================
+
+class AntiSpoofingResult {
+
+  final bool isLive;
+
+  final double liveScore;
+
+  final double spoofScore;
+
+  final int predictedClass;
+
+  final List<double> scores;
+
+  final int processingTimeMs;
+
+  final String message;
+
+  AntiSpoofingResult({
+
+    required this.isLive,
+
+    required this.liveScore,
+
+    required this.spoofScore,
+
+    required this.predictedClass,
+
+    required List<double> scores,
+
+    required this.processingTimeMs,
+
+    required this.message,
+
+  }) : scores = List.unmodifiable(scores);
+
+
+  bool get isSpoof => !isLive;
+
+
+  double get livePercentage =>
+      liveScore * 100;
+
+
+  double get spoofPercentage =>
+      spoofScore * 100;
+
+
+  String get status =>
+      isLive ? 'LIVE_CANDIDATE' : 'REJECTED';
+
+
+  Map<String, dynamic> toJson() {
+
+    return {
+
+      'isLive': isLive,
+
+      'liveScore': liveScore,
+
+      'spoofScore': spoofScore,
+
+      'predictedClass': predictedClass,
+
+      'scores': scores,
+
+      'processingTimeMs': processingTimeMs,
+
+      'message': message,
+    };
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\anti_spoofing\screens\anti_spoofing_test_screen.dart
+========================================
+import 'dart:io';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/material.dart';
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+
+import '../models/anti_spoofing_result.dart';
+import '../services/anti_spoofing_service.dart';
+
+class AntiSpoofingTestScreen extends StatefulWidget {
+  const AntiSpoofingTestScreen({super.key});
+
+  @override
+  State<AntiSpoofingTestScreen> createState() =>
+      _AntiSpoofingTestScreenState();
+}
+
+class _AntiSpoofingTestScreenState
+    extends State<AntiSpoofingTestScreen>
+    with WidgetsBindingObserver {
+
+  CameraController? _cameraController;
+
+  final AntiSpoofingService _antiSpoofingService =
+  AntiSpoofingService();
+
+  final FaceDetector _faceDetector = FaceDetector(
+    options: FaceDetectorOptions(
+      performanceMode: FaceDetectorMode.fast,
+      minFaceSize: 0.15,
+    ),
+  );
+
+  AntiSpoofingResult? _result;
+
+  bool _isInitializing = true;
+  bool _isProcessing = false;
+  bool _modelReady = false;
+  bool _disposed = false;
+  bool _foreground = true;
+
+  String? _errorMessage;
+
+  Future<void> _queue = Future<void>.value();
+
+  Future<void> _runSerial(
+      Future<void> Function() operation,
+      ) {
+    final next = _queue.then((_) => operation());
+
+    _queue = next.then<void>(
+          (_) {},
+      onError: (Object error, StackTrace stack) {
+        debugPrint('Anti-spoofing operation failed: $error');
+      },
+    );
+
+    return next;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+
+    WidgetsBinding.instance.addObserver(this);
+
+    _runSerial(_initialize);
+  }
+
+  Future<void> _initialize() async {
+    if (_disposed || !_foreground) return;
+
+    if (mounted) {
+      setState(() {
+        _isInitializing = true;
+        _errorMessage = null;
+      });
+    }
+
+    CameraController? newController;
+
+    try {
+      if (!_modelReady) {
+        await _antiSpoofingService.initialize();
+        _modelReady = true;
+      }
+
+      if (_disposed || !_foreground) return;
+
+      final cameras = await availableCameras();
+
+      final frontCameras = cameras.where(
+            (camera) =>
+        camera.lensDirection ==
+            CameraLensDirection.front,
+      );
+
+      if (frontCameras.isEmpty) {
+        throw Exception('Front camera not available');
+      }
+
+      newController = CameraController(
+        frontCameras.first,
+        ResolutionPreset.medium,
+        enableAudio: false,
+      );
+
+      await newController.initialize();
+
+      if (_disposed || !_foreground) {
+        await newController.dispose();
+        return;
+      }
+
+      _cameraController = newController;
+
+      if (mounted) {
+        setState(() {
+          _isInitializing = false;
+        });
+      }
+
+    } catch (error) {
+      if (newController != null &&
+          newController != _cameraController) {
+        await newController.dispose();
+      }
+
+      if (mounted && !_disposed) {
+        setState(() {
+          _isInitializing = false;
+          _errorMessage = error.toString();
+        });
+      }
+    }
+  }
+
+  Future<void> _testLiveness() async {
+    if (_isProcessing ||
+        _isInitializing ||
+        _disposed ||
+        !_foreground) {
+      return;
+    }
+
+    setState(() {
+      _isProcessing = true;
+      _result = null;
+      _errorMessage = null;
+    });
+
+    await _runSerial(() async {
+      XFile? capturedImage;
+
+      try {
+        final controller = _cameraController;
+
+        if (_disposed ||
+            !_foreground ||
+            controller == null ||
+            !controller.value.isInitialized) {
+          return;
+        }
+
+        capturedImage = await controller.takePicture();
+
+        final inputImage = InputImage.fromFilePath(
+          capturedImage.path,
+        );
+
+        final faces = await _faceDetector.processImage(
+          inputImage,
+        );
+
+        if (faces.isEmpty) {
+          throw Exception('No face detected');
+        }
+
+        if (faces.length != 1) {
+          throw Exception(
+            'Only one face must be visible',
+          );
+        }
+
+        final face = faces.first;
+
+        if (face.boundingBox.width < 70 ||
+            face.boundingBox.height < 70) {
+          throw Exception(
+            'Move closer to the camera',
+          );
+        }
+
+        final result =
+        await _antiSpoofingService.checkLiveness(
+          imagePath: capturedImage.path,
+          boundingBox: face.boundingBox,
+        );
+
+        debugPrint('ANTI-SPOOFING RESULT');
+        debugPrint('Live: ${result.isLive}');
+        debugPrint('Live score: ${result.liveScore}');
+        debugPrint('Spoof score: ${result.spoofScore}');
+        debugPrint('Class: ${result.predictedClass}');
+        debugPrint('Scores: ${result.scores}');
+        debugPrint(
+          'Processing: ${result.processingTimeMs} ms',
+        );
+
+        if (mounted && !_disposed && _foreground) {
+          setState(() {
+            _result = result;
+          });
+        }
+
+      } catch (error) {
+        if (mounted && !_disposed) {
+          setState(() {
+            _errorMessage = error.toString();
+          });
+        }
+
+      } finally {
+        if (capturedImage != null) {
+          try {
+            final file = File(capturedImage.path);
+
+            if (await file.exists()) {
+              await file.delete();
+            }
+          } catch (error) {
+            debugPrint(
+              'Temporary image cleanup failed',
+            );
+          }
+        }
+
+        if (mounted && !_disposed) {
+          setState(() {
+            _isProcessing = false;
+          });
+        }
+      }
+    });
+  }
+
+  Future<void> _releaseCamera() async {
+    final controller = _cameraController;
+
+    _cameraController = null;
+
+    if (controller != null) {
+      await controller.dispose();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(
+      AppLifecycleState state,
+      ) {
+    if (_disposed) return;
+
+    if (state == AppLifecycleState.resumed) {
+      _foreground = true;
+
+      _runSerial(() async {
+        if (_disposed || !_foreground) return;
+
+        if (_cameraController == null) {
+          await _initialize();
+        }
+      });
+
+    } else {
+      _foreground = false;
+
+      if (mounted) {
+        setState(() {
+          _isInitializing = true;
+          _result = null;
+        });
+      }
+
+      _runSerial(_releaseCamera);
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+
+    WidgetsBinding.instance.removeObserver(this);
+
+    _runSerial(() async {
+      try {
+        await _releaseCamera();
+      } finally {
+        try {
+          await _faceDetector.close();
+        } finally {
+          _antiSpoofingService.dispose();
+        }
+      }
+    });
+
+    super.dispose();
+  }
+  Widget _buildCameraPreview() {
+    final controller = _cameraController;
+
+    if (_isInitializing) {
+      return const Center(
+        child: CircularProgressIndicator(),
+      );
+    }
+
+    if (controller == null ||
+        !controller.value.isInitialized) {
+      return const Center(
+        child: Text('Camera unavailable'),
+      );
+    }
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Center(
+            child: CameraPreview(controller),
+          ),
+
+          IgnorePointer(
+            child: Center(
+              child: Container(
+                width: 200,
+                height: 270,
+                decoration: BoxDecoration(
+                  borderRadius:
+                  BorderRadius.circular(150),
+                  border: Border.all(
+                    color: _result == null
+                        ? Colors.white
+                        : _result!.isLive
+                        ? Colors.greenAccent
+                        : Colors.redAccent,
+                    width: 3,
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          const Positioned(
+            bottom: 16,
+            left: 8,
+            right: 8,
+            child: Text(
+              'Position face inside the guide',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.bold,
+                shadows: [
+                  Shadow(
+                    color: Colors.black,
+                    blurRadius: 6,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildResult() {
+    final result = _result;
+
+    if (result == null) {
+      return const Card(
+        child: Padding(
+          padding: EdgeInsets.all(20),
+          child: Center(
+            child: Text(
+              'Capture a face to test liveness',
+            ),
+          ),
+        ),
+      );
+    }
+
+    final color = result.isLive
+        ? Colors.green
+        : Colors.red;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          children: [
+            Icon(
+              result.isLive
+                  ? Icons.verified_user
+                  : Icons.gpp_bad,
+              color: color,
+              size: 48,
+            ),
+
+            const SizedBox(height: 8),
+
+            Text(
+              result.isLive
+                  ? 'LIVE FACE DETECTED'
+                  : 'POSSIBLE SPOOF DETECTED',
+              style: TextStyle(
+                color: color,
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+
+            const SizedBox(height: 12),
+
+            const Divider(),
+
+            _buildValue(
+              'Live score',
+              '${(result.liveScore * 100).toStringAsFixed(2)}%',
+            ),
+
+            _buildValue(
+              'Spoof score',
+              '${(result.spoofScore * 100).toStringAsFixed(2)}%',
+            ),
+
+            _buildValue(
+              'Predicted class',
+              result.predictedClass.toString(),
+            ),
+
+            _buildValue(
+              'Processing time',
+              '${result.processingTimeMs} ms',
+            ),
+
+            _buildValue(
+              'Model',
+              'MiniFASNet V2',
+            ),
+
+            const Divider(),
+
+            Text(
+              'Raw scores: ${result.scores.map(
+                    (score) => score.toStringAsFixed(4),
+              ).join(', ')}',
+            ),
+
+            const SizedBox(height: 8),
+
+            Text(result.message),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildValue(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        vertical: 6,
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(label),
+          ),
+          Flexible(
+            child: Text(
+              value,
+              textAlign: TextAlign.end,
+              style: const TextStyle(
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Anti-Spoofing Test'),
+      ),
+
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            children: [
+              SizedBox(
+                height: 360,
+                width: double.infinity,
+                child: _buildCameraPreview(),
+              ),
+
+              const SizedBox(height: 16),
+
+              if (_errorMessage != null)
+                Card(
+                  color: Colors.red.shade50,
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(
+                      _errorMessage!,
+                      style: const TextStyle(
+                        color: Colors.red,
+                      ),
+                    ),
+                  ),
+                ),
+
+              _buildResult(),
+
+              const SizedBox(height: 16),
+
+              SizedBox(
+                width: double.infinity,
+                height: 52,
+                child: ElevatedButton.icon(
+                  onPressed: _isInitializing ||
+                      _isProcessing ||
+                      _cameraController == null
+                      ? null
+                      : _testLiveness,
+
+                  icon: _isProcessing
+                      ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child:
+                    CircularProgressIndicator(
+                      strokeWidth: 2,
+                    ),
+                  )
+                      : const Icon(
+                    Icons.document_scanner,
+                  ),
+
+                  label: Text(
+                    _isProcessing
+                        ? 'ANALYZING FACE...'
+                        : 'TEST LIVENESS',
+                  ),
+                ),
+              ),
+
+              if (!_isInitializing &&
+                  _cameraController == null)
+                TextButton(
+                  onPressed: () {
+                    _runSerial(_initialize);
+                  },
+                  child: const Text('Retry camera'),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\anti_spoofing\services\anti_spoofing_model_service.dart
+========================================
+
+import 'package:flutter/foundation.dart';
+import 'package:tflite_flutter/tflite_flutter.dart';
+
+import '../config/anti_spoofing_config.dart';
+
+class AntiSpoofingModelService {
+
+  Interpreter? _interpreter;
+
+  bool get isInitialized =>
+      _interpreter != null;
+
+
+  // ==========================================
+  // INITIALIZE MODEL
+  // ==========================================
+
+  Future<void> initialize() async {
+
+    if (isInitialized) return;
+
+    final options = InterpreterOptions()
+      ..threads =
+          AntiSpoofingConfig.interpreterThreads;
+
+    final interpreter =
+    await Interpreter.fromAsset(
+
+      AntiSpoofingConfig.modelPath,
+
+      options: options,
+    );
+
+    try {
+
+      final inputs =
+      interpreter.getInputTensors();
+
+      final outputs =
+      interpreter.getOutputTensors();
+
+      if (inputs.length != 1 ||
+          outputs.length != 1) {
+
+        throw StateError(
+          'Invalid anti-spoofing tensor count',
+        );
+      }
+
+      final input = inputs.first;
+
+      final output = outputs.first;
+
+      if (!listEquals(
+        input.shape,
+        [1, 3, 80, 80],
+      )) {
+
+        throw StateError(
+          'Invalid input shape: ${input.shape}',
+        );
+      }
+
+      if (!listEquals(
+        output.shape,
+        [1, 3],
+      )) {
+
+        throw StateError(
+          'Invalid output shape: ${output.shape}',
+        );
+      }
+
+      if (input.type != TensorType.float32 ||
+          output.type != TensorType.float32) {
+
+        throw StateError(
+          'Invalid anti-spoofing tensor type',
+        );
+      }
+
+      _interpreter = interpreter;
+
+      debugPrint(
+        '========== ANTI-SPOOFING MODEL ==========',
+      );
+
+      debugPrint(
+        'Input shape: ${input.shape}',
+      );
+
+      debugPrint(
+        'Input type: ${input.type}',
+      );
+
+      debugPrint(
+        'Output shape: ${output.shape}',
+      );
+
+      debugPrint(
+        'Output type: ${output.type}',
+      );
+
+      debugPrint(
+        'Anti-spoofing model initialized',
+      );
+
+      debugPrint(
+        '=========================================',
+      );
+
+    } catch (_) {
+
+      interpreter.close();
+
+      rethrow;
+    }
+  }
+
+
+  // ==========================================
+  // RUN MODEL INFERENCE
+  // ==========================================
+
+  List<double> predict(
+
+      List<List<List<List<double>>>> input,
+
+      ) {
+
+    final interpreter = _interpreter;
+
+    if (interpreter == null) {
+
+      throw StateError(
+        'Anti-spoofing model not initialized',
+      );
+    }
+
+    _validateInput(input);
+
+    final output = [
+
+      List<double>.filled(
+        AntiSpoofingConfig.outputClasses,
+        0.0,
+      ),
+    ];
+
+    interpreter.run(
+      input,
+      output,
+    );
+
+    final scores =
+    List<double>.from(output.first);
+
+    _validateOutput(scores);
+
+    return scores;
+  }
+
+
+  // ==========================================
+  // VALIDATE INPUT
+  // ==========================================
+
+  void _validateInput(
+
+      List<List<List<List<double>>>> input,
+
+      ) {
+
+    if (input.length != 1 ||
+        input.first.length != 3) {
+
+      throw StateError(
+        'Invalid input batch or channel count',
+      );
+    }
+
+    for (final channel in input.first) {
+
+      if (channel.length != 80) {
+
+        throw StateError(
+          'Invalid input height',
+        );
+      }
+
+      for (final row in channel) {
+
+        if (row.length != 80) {
+
+          throw StateError(
+            'Invalid input width',
+          );
+        }
+
+        for (final value in row) {
+
+          if (!value.isFinite ||
+              value < 0 ||
+              value > 255) {
+
+            throw StateError(
+              'Invalid input pixel',
+            );
+          }
+        }
+      }
+    }
+  }
+
+
+  // ==========================================
+  // VALIDATE OUTPUT
+  // ==========================================
+
+  void _validateOutput(
+      List<double> scores,
+      ) {
+
+    if (scores.length !=
+        AntiSpoofingConfig.outputClasses) {
+
+      throw StateError(
+        'Invalid output class count',
+      );
+    }
+
+    for (final score in scores) {
+
+      if (!score.isFinite ||
+          score < 0 ||
+          score > 1) {
+
+        throw StateError(
+          'Invalid anti-spoofing probability',
+        );
+      }
+    }
+
+    final sum = scores.fold<double>(
+
+      0.0,
+
+          (total, score) => total + score,
+    );
+
+    if ((sum - 1.0).abs() >
+        AntiSpoofingConfig.probabilityTolerance) {
+
+      throw StateError(
+        'Model output is not a valid '
+            'probability distribution',
+      );
+    }
+  }
+
+
+  // ==========================================
+  // RELEASE MODEL
+  // ==========================================
+
+  void dispose() {
+
+    _interpreter?.close();
+
+    _interpreter = null;
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\anti_spoofing\services\anti_spoofing_preprocessing_service.dart
+========================================
+
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui';
+
+import 'package:flutter/foundation.dart';
+import 'package:image/image.dart' as img;
+
+import '../config/anti_spoofing_config.dart';
+
+class AntiSpoofingPreprocessingService {
+
+  // ==========================================
+  // PREPARE MODEL INPUT
+  // ==========================================
+
+  Future<List<List<List<List<double>>>>> prepareInput({
+
+    required String imagePath,
+
+    required Rect boundingBox,
+
+  }) async {
+
+    final stopwatch = Stopwatch()..start();
+
+
+    // ========================================
+    // 1. READ IMAGE
+    // ========================================
+
+    final file = File(imagePath);
+
+    if (!await file.exists()) {
+
+      throw Exception('Face image not found');
+    }
+
+    final bytes = await file.readAsBytes();
+
+    final decodedImage = img.decodeImage(bytes);
+
+    if (decodedImage == null) {
+
+      throw Exception('Unable to decode face image');
+    }
+
+
+    // ========================================
+    // 2. CORRECT IMAGE ORIENTATION
+    // ========================================
+
+    final image = img.bakeOrientation(decodedImage);
+
+
+    // ========================================
+    // 3. VALIDATE FACE BOUNDING BOX
+    // ========================================
+
+    if (!boundingBox.left.isFinite ||
+        !boundingBox.top.isFinite ||
+        !boundingBox.right.isFinite ||
+        !boundingBox.bottom.isFinite) {
+
+      throw Exception('Invalid face coordinates');
+    }
+
+    if (boundingBox.width <
+        AntiSpoofingConfig.minimumFaceSize ||
+        boundingBox.height <
+            AntiSpoofingConfig.minimumFaceSize) {
+
+      throw Exception('Face is too small');
+    }
+
+    if (boundingBox.left < 0 ||
+        boundingBox.top < 0 ||
+        boundingBox.right > image.width ||
+        boundingBox.bottom > image.height) {
+
+      throw Exception(
+        'Face bounding box outside image boundaries',
+      );
+    }
+
+
+    // ========================================
+    // 4. CALCULATE EXPANDED FACE CROP
+    // ========================================
+
+    final crop = _calculateCrop(
+      imageWidth: image.width,
+      imageHeight: image.height,
+      boundingBox: boundingBox,
+    );
+
+
+    // ========================================
+    // 5. CROP FACE WITH SURROUNDING AREA
+    // ========================================
+
+    final croppedImage = img.copyCrop(
+
+      image,
+
+      x: crop.left.toInt(),
+
+      y: crop.top.toInt(),
+
+      width: crop.width.toInt(),
+
+      height: crop.height.toInt(),
+    );
+
+
+    // ========================================
+    // 6. RESIZE IMAGE TO 80 x 80
+    // ========================================
+
+    final resizedImage = img.copyResize(
+
+      croppedImage,
+
+      width: AntiSpoofingConfig.inputWidth,
+
+      height: AntiSpoofingConfig.inputHeight,
+
+      interpolation: img.Interpolation.linear,
+    );
+
+
+    // ========================================
+    // 7. CONVERT IMAGE TO BGR NCHW
+    // ========================================
+
+    final input = List.generate(
+
+      1,
+
+          (_) => List.generate(
+
+        AntiSpoofingConfig.inputChannels,
+
+            (_) => List.generate(
+
+          AntiSpoofingConfig.inputHeight,
+
+              (_) => List<double>.filled(
+
+            AntiSpoofingConfig.inputWidth,
+
+            0.0,
+          ),
+        ),
+      ),
+    );
+
+    for (
+    int y = 0;
+    y < AntiSpoofingConfig.inputHeight;
+    y++
+    ) {
+
+      for (
+      int x = 0;
+      x < AntiSpoofingConfig.inputWidth;
+      x++
+      ) {
+
+        final pixel = resizedImage.getPixel(x, y);
+
+        // Channel 0: Blue
+
+        input[0][0][y][x] =
+            pixel.b.toDouble();
+
+        // Channel 1: Green
+
+        input[0][1][y][x] =
+            pixel.g.toDouble();
+
+        // Channel 2: Red
+
+        input[0][2][y][x] =
+            pixel.r.toDouble();
+      }
+    }
+
+
+    // ========================================
+    // 8. VALIDATE INPUT TENSOR
+    // ========================================
+
+    _validateInput(input);
+
+    stopwatch.stop();
+
+    debugPrint(
+      '========== ANTI-SPOOFING PREPROCESSING ==========',
+    );
+
+    debugPrint(
+      'Original image: ${image.width} x ${image.height}',
+    );
+
+    debugPrint(
+      'Face size: '
+          '${boundingBox.width} x ${boundingBox.height}',
+    );
+
+    debugPrint(
+      'Crop size: ${crop.width} x ${crop.height}',
+    );
+
+    debugPrint('Resized image: 80 x 80');
+
+    debugPrint('Channel order: BGR');
+
+    debugPrint('Input shape: [1, 3, 80, 80]');
+
+    debugPrint('Pixel range: 0 - 255');
+
+    debugPrint(
+      'Processing: ${stopwatch.elapsedMilliseconds} ms',
+    );
+
+    debugPrint(
+      '=================================================',
+    );
+
+    return input;
+  }
+
+
+  // ==========================================
+  // CALCULATE FACE CROP
+  // ==========================================
+
+  Rect _calculateCrop({
+
+    required int imageWidth,
+
+    required int imageHeight,
+
+    required Rect boundingBox,
+
+  }) {
+
+    final faceWidth = boundingBox.width;
+
+    final faceHeight = boundingBox.height;
+
+    // Reduce scale when the expanded crop
+    // cannot fit inside the original image.
+
+    final maximumScale = math.min(
+
+      imageWidth / faceWidth,
+
+      imageHeight / faceHeight,
+    );
+
+    final scale = math.min(
+
+      AntiSpoofingConfig.cropScale,
+
+      maximumScale,
+    );
+
+    final cropWidth = math.min(
+
+      imageWidth,
+
+      math.max(1, (faceWidth * scale).floor()),
+    );
+
+    final cropHeight = math.min(
+
+      imageHeight,
+
+      math.max(1, (faceHeight * scale).floor()),
+    );
+
+    final centerX = boundingBox.center.dx;
+
+    final centerY = boundingBox.center.dy;
+
+    // Shift the crop inward at image boundaries.
+
+    final left = (centerX - cropWidth / 2)
+        .round()
+        .clamp(0, imageWidth - cropWidth)
+        .toInt();
+
+    final top = (centerY - cropHeight / 2)
+        .round()
+        .clamp(0, imageHeight - cropHeight)
+        .toInt();
+
+    return Rect.fromLTWH(
+
+      left.toDouble(),
+
+      top.toDouble(),
+
+      cropWidth.toDouble(),
+
+      cropHeight.toDouble(),
+    );
+  }
+
+
+  // ==========================================
+  // VALIDATE MODEL INPUT
+  // ==========================================
+
+  void _validateInput(
+      List<List<List<List<double>>>> input,
+      ) {
+
+    if (input.length != 1) {
+
+      throw Exception('Invalid input batch size');
+    }
+
+    if (input[0].length !=
+        AntiSpoofingConfig.inputChannels) {
+
+      throw Exception('Invalid input channel count');
+    }
+
+    for (final channel in input[0]) {
+
+      if (channel.length !=
+          AntiSpoofingConfig.inputHeight) {
+
+        throw Exception('Invalid input height');
+      }
+
+      for (final row in channel) {
+
+        if (row.length !=
+            AntiSpoofingConfig.inputWidth) {
+
+          throw Exception('Invalid input width');
+        }
+
+        for (final value in row) {
+
+          if (!value.isFinite ||
+              value < 0 ||
+              value > 255) {
+
+            throw Exception('Invalid pixel value');
+          }
+        }
+      }
+    }
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\anti_spoofing\services\anti_spoofing_service.dart
+========================================
+
+import 'dart:ui';
+
+import 'package:flutter/foundation.dart';
+
+import '../config/anti_spoofing_config.dart';
+import '../models/anti_spoofing_result.dart';
+
+import 'anti_spoofing_model_service.dart';
+import 'anti_spoofing_preprocessing_service.dart';
+
+class AntiSpoofingService {
+
+  final AntiSpoofingModelService _modelService =
+  AntiSpoofingModelService();
+
+  final AntiSpoofingPreprocessingService
+  _preprocessingService =
+  AntiSpoofingPreprocessingService();
+
+  bool _isProcessing = false;
+
+  bool _isInitializing = false;
+
+  bool _isDisposed = false;
+
+  bool get isProcessing => _isProcessing;
+
+  bool get isInitialized =>
+      !_isDisposed && _modelService.isInitialized;
+
+
+  // ==========================================
+  // INITIALIZE
+  // ==========================================
+
+  Future<void> initialize() async {
+
+    if (_isDisposed) {
+
+      throw StateError(
+        'Anti-spoofing service disposed',
+      );
+    }
+
+    if (isInitialized) return;
+
+    if (_isInitializing) {
+
+      throw StateError(
+        'Model initialization in progress',
+      );
+    }
+
+    _isInitializing = true;
+
+    try {
+
+      await _modelService.initialize();
+
+    } finally {
+
+      _isInitializing = false;
+    }
+  }
+
+
+  // ==========================================
+  // CHECK FACE LIVENESS
+  // ==========================================
+
+  Future<AntiSpoofingResult> checkLiveness({
+
+    required String imagePath,
+
+    required Rect boundingBox,
+
+  }) async {
+
+    if (!isInitialized) {
+
+      throw StateError(
+        'Anti-spoofing service not initialized',
+      );
+    }
+
+    if (_isProcessing) {
+
+      throw StateError(
+        'Anti-spoofing already processing',
+      );
+    }
+
+    _isProcessing = true;
+
+    final stopwatch = Stopwatch()..start();
+
+    try {
+
+      // 1. Prepare image
+
+      final input =
+      await _preprocessingService.prepareInput(
+
+        imagePath: imagePath,
+
+        boundingBox: boundingBox,
+      );
+
+
+      // 2. Run model
+
+      final scores =
+      _modelService.predict(input);
+
+
+      // 3. Extract live and spoof scores
+
+      final liveScore =
+      scores[AntiSpoofingConfig.liveClassIndex];
+
+      final spoofScore =
+          scores[0] + scores[2];
+
+
+      // 4. Find highest scoring class
+
+      int predictedClass = 0;
+
+      for (int i = 1; i < scores.length; i++) {
+
+        if (scores[i] >
+            scores[predictedClass]) {
+
+          predictedClass = i;
+        }
+      }
+
+
+      // 5. Apply classification rules
+
+      final bool isLive =
+
+          predictedClass ==
+              AntiSpoofingConfig.liveClassIndex &&
+
+              liveScore >=
+                  AntiSpoofingConfig.liveThreshold;
+
+      stopwatch.stop();
+
+
+      // 6. Prepare result
+
+      final result = AntiSpoofingResult(
+
+        isLive: isLive,
+
+        liveScore: liveScore,
+
+        spoofScore: spoofScore,
+
+        predictedClass: predictedClass,
+
+        scores: scores,
+
+        processingTimeMs:
+        stopwatch.elapsedMilliseconds,
+
+        message: isLive
+
+            ? 'Passive liveness check passed'
+
+            : 'Spoof suspected or insufficient '
+            'liveness confidence',
+      );
+
+
+      // 7. Debug output
+
+      if (kDebugMode) {
+
+        debugPrint(
+          '========== ANTI-SPOOFING RESULT ==========',
+        );
+
+        debugPrint(
+          'Class 0: ${scores[0].toStringAsFixed(6)}',
+        );
+
+        debugPrint(
+          'Class 1: ${scores[1].toStringAsFixed(6)}',
+        );
+
+        debugPrint(
+          'Class 2: ${scores[2].toStringAsFixed(6)}',
+        );
+
+        debugPrint(
+          'Live score: '
+              '${result.livePercentage.toStringAsFixed(2)}%',
+        );
+
+        debugPrint(
+          'Spoof score: '
+              '${result.spoofPercentage.toStringAsFixed(2)}%',
+        );
+
+        debugPrint(
+          'Predicted class: $predictedClass',
+        );
+
+        debugPrint(
+          'Status: ${result.status}',
+        );
+
+        debugPrint(
+          'Processing: '
+              '${result.processingTimeMs} ms',
+        );
+
+        debugPrint(
+          '==========================================',
+        );
+      }
+
+      return result;
+
+    } finally {
+
+      _isProcessing = false;
+    }
+  }
+
+
+  // ==========================================
+  // DISPOSE
+  // ==========================================
+
+  void dispose() {
+
+    if (_isProcessing || _isInitializing) {
+
+      throw StateError(
+        'Cannot dispose while processing',
+      );
+    }
+
+    if (_isDisposed) return;
+
+    _modelService.dispose();
+
+    _isDisposed = true;
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\camera\services\camera_service.dart
+========================================
+
+import 'dart:io';
+
+import 'package:camera/camera.dart';
+
+class CameraService {
+
+  Future<CameraController> initializeCamera() async {
+
+    // STEP 1: Get available cameras
+
+    final cameras = await availableCameras();
+
+    if (cameras.isEmpty) {
+
+      throw Exception('No cameras available');
+    }
+
+    // STEP 2: Select front camera
+
+    final selectedCamera = cameras.firstWhere(
+
+          (camera) =>
+      camera.lensDirection ==
+          CameraLensDirection.front,
+
+      orElse: () => throw StateError(
+        'Front camera is unavailable',
+      ),
+    );
+
+    // STEP 3: Create camera controller
+
+    final controller = CameraController(
+
+      selectedCamera,
+
+      ResolutionPreset.medium,
+
+      enableAudio: false,
+
+      imageFormatGroup: Platform.isAndroid
+
+          ? ImageFormatGroup.nv21
+
+          : ImageFormatGroup.bgra8888,
+    );
+
+    // STEP 4: Initialize camera
+
+    try {
+
+      await controller.initialize();
+
+      return controller;
+
+    } catch (_) {
+
+      await controller.dispose();
+
+      rethrow;
+    }
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\camera\widgets\face_guide_painter.dart
+========================================
+import 'package:flutter/material.dart';
+
+class FaceGuidePainter extends CustomPainter {
+  final bool isFaceDetected;
+
+  const FaceGuidePainter({
+    this.isFaceDetected = false,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final oval = Rect.fromCenter(
+      center: Offset(
+        size.width / 2,
+        size.height / 2,
+      ),
+      width: size.width * 0.72,
+      height: size.height * 0.80,
+    );
+
+    final backgroundPath = Path()
+      ..addRect(
+        Rect.fromLTWH(
+          0,
+          0,
+          size.width,
+          size.height,
+        ),
+      );
+
+    final ovalPath = Path()..addOval(oval);
+
+    final overlayPath = Path.combine(
+      PathOperation.difference,
+      backgroundPath,
+      ovalPath,
+    );
+
+    final overlayPaint = Paint()
+      ..color = Colors.black38;
+
+    canvas.drawPath(
+      overlayPath,
+      overlayPaint,
+    );
+
+    final borderPaint = Paint()
+      ..color = isFaceDetected
+          ? Colors.greenAccent
+          : Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 4;
+
+    canvas.drawOval(
+      oval,
+      borderPaint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(
+      covariant FaceGuidePainter oldDelegate,
+      ) {
+    return oldDelegate.isFaceDetected != isFaceDetected;
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\face_recognition\services\central_recognition_service.dart
+========================================
+
+import 'dart:ui';
+
+import 'package:dio/dio.dart';
+
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+
+import '../../../core/config/api_config.dart';
+
+import '../../../core/network/api_client.dart';
+
+import '../../../core/network/api_exception.dart';
+
+import '../models/central_recognition_result.dart';
+
+import 'face_embedding_service.dart';
+
+class CentralRecognitionService {
+
+  static const String modelVersion =
+      'qualcomm-mobilefacenet-float-v1';
+
+  final Dio _dio = ApiClient.instance.dio;
+
+  final FaceEmbeddingService _embeddingService =
+  FaceEmbeddingService();
+
+  final FaceDetector _faceDetector = FaceDetector(
+
+    options: FaceDetectorOptions(
+
+      performanceMode:
+      FaceDetectorMode.fast,
+
+      enableLandmarks: true,
+
+      minFaceSize: 0.10,
+    ),
+  );
+
+  bool _isInitialized = false;
+
+  bool _isProcessing = false;
+
+  bool _isDisposed = false;
+
+  // ==========================================
+  // INITIALIZE
+  // ==========================================
+
+  Future<void> initialize() async {
+
+    if (_isDisposed) {
+      throw StateError('Recognition service disposed');
+    }
+
+    if (_isInitialized) return;
+
+    await _embeddingService.initialize();
+
+    _isInitialized = true;
+  }
+
+  // ==========================================
+  // RECOGNIZE EMPLOYEE
+  // ==========================================
+
+  Future<CentralRecognitionResult> recognizeEmployee(
+      String imagePath,
+      ) async {
+
+    if (_isDisposed || !_isInitialized) {
+
+      throw StateError(
+        'Recognition service is not initialized',
+      );
+    }
+
+    if (_isProcessing) {
+
+      throw const ApiException(
+        'Recognition already in progress',
+      );
+    }
+
+    _isProcessing = true;
+
+    try {
+
+      // STEP 1: DETECT FACE
+
+      final inputImage =
+      InputImage.fromFilePath(imagePath);
+
+      final faces =
+      await _faceDetector.processImage(
+        inputImage,
+      );
+
+      if (faces.isEmpty) {
+
+        return _notRecognized(
+          'No face detected',
+        );
+      }
+
+      if (faces.length != 1) {
+
+        return _notRecognized(
+          'Only one face is allowed',
+        );
+      }
+
+      final face = faces.first;
+
+      final Rect boundingBox =
+          face.boundingBox;
+
+      // STEP 2: VALIDATE FACE SIZE
+
+      if (boundingBox.width < 70 ||
+          boundingBox.height < 70) {
+
+        return _notRecognized(
+          'Move closer to the camera',
+        );
+      }
+
+      // STEP 3: GENERATE EMBEDDING
+
+      final embedding =
+      await _embeddingService.generateEmbedding(
+
+        imagePath,
+
+        boundingBox: boundingBox,
+      );
+
+      // STEP 4: VALIDATE EMBEDDING
+
+      if (!_isValidEmbedding(embedding)) {
+
+        throw const ApiException(
+          'Invalid generated face embedding',
+        );
+      }
+
+      // STEP 5: CALL CENTRAL API
+
+      return await recognizeEmbedding(
+        embedding,
+      );
+
+    } finally {
+
+      _isProcessing = false;
+    }
+  }
+
+  // ==========================================
+  // SEND EMBEDDING TO SPRING BOOT
+  // ==========================================
+
+  Future<CentralRecognitionResult> recognizeEmbedding(
+      List<double> embedding,
+      ) async {
+
+    if (_isDisposed) {
+      throw StateError('Recognition service disposed');
+    }
+
+    if (!_isValidEmbedding(embedding)) {
+
+      throw const ApiException(
+        'Invalid biometric embedding',
+      );
+    }
+
+    try {
+
+      final response = await _dio.post(
+
+        ApiConfig.faceRecognition,
+
+        data: {
+
+          'modelVersion': modelVersion,
+
+          'embedding': embedding,
+        },
+      );
+
+      final body = response.data;
+
+      if (body is! Map ||
+          body['success'] != true ||
+          body['data'] is! Map) {
+
+        throw const ApiException(
+          'Invalid recognition response',
+        );
+      }
+
+      final result =
+      CentralRecognitionResult.fromJson(
+
+        Map<String, dynamic>.from(
+          body['data'],
+        ),
+      );
+
+      if (result.recognized &&
+          (result.employeeId == null ||
+              result.employeeCode == null ||
+              result.fullName == null)) {
+
+        throw const ApiException(
+          'Incomplete recognized employee details',
+        );
+      }
+
+      return result;
+
+    } on DioException catch (error) {
+
+      throw ApiException.fromDioException(error);
+    }
+  }
+
+  // ==========================================
+  // VALIDATE EMBEDDING
+  // ==========================================
+
+  bool _isValidEmbedding(
+      List<double> embedding,
+      ) {
+
+    if (embedding.length != 128) {
+      return false;
+    }
+
+    double squaredNorm = 0;
+
+    for (final value in embedding) {
+
+      if (!value.isFinite ||
+          value.abs() > 1.000001) {
+
+        return false;
+      }
+
+      squaredNorm += value * value;
+    }
+
+    return (squaredNorm - 1.0).abs() <= 0.001;
+  }
+
+  // ==========================================
+  // LOCAL VALIDATION FAILURE
+  // ==========================================
+
+  CentralRecognitionResult _notRecognized(
+      String message,
+      ) {
+
+    return CentralRecognitionResult(
+
+      recognized: false,
+
+      processingTimeMs: 0,
+
+      message: message,
+    );
+  }
+
+  // ==========================================
+  // DISPOSE
+  // ==========================================
+
+  Future<void> dispose() async {
+
+    if (_isDisposed) return;
+
+    if (_isProcessing) {
+      throw StateError(
+        'Wait for recognition to finish before disposal',
+      );
+    }
+
+    _isDisposed = true;
+
+    _isInitialized = false;
+
+    await _faceDetector.close();
+
+    _embeddingService.dispose();
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\face_recognition\models\central_recognition_result.dart
+========================================
+
+class CentralRecognitionResult {
+
+  final bool recognized;
+
+  final int? employeeId;
+
+  final String? employeeCode;
+
+  final String? fullName;
+
+  final String? companyName;
+
+  final String? departmentName;
+
+  final String? matchedPose;
+
+  final double? similarity;
+
+  final double? similarityMargin;
+
+  final int processingTimeMs;
+
+  final String message;
+
+  const CentralRecognitionResult({
+
+    required this.recognized,
+
+    this.employeeId,
+
+    this.employeeCode,
+
+    this.fullName,
+
+    this.companyName,
+
+    this.departmentName,
+
+    this.matchedPose,
+
+    this.similarity,
+
+    this.similarityMargin,
+
+    required this.processingTimeMs,
+
+    required this.message,
+  });
+
+  // ==========================================
+  // SIMILARITY SCORE
+  // ==========================================
+
+  String get similarityDisplay {
+
+    if (similarity == null) {
+      return 'N/A';
+    }
+
+    return similarity!.toStringAsFixed(4);
+  }
+
+  // ==========================================
+  // JSON RESPONSE
+  // ==========================================
+
+  factory CentralRecognitionResult.fromJson(
+      Map<String, dynamic> json,
+      ) {
+
+    return CentralRecognitionResult(
+
+      recognized:
+      json['recognized'] as bool,
+
+      employeeId:
+      json['employeeId'] as int?,
+
+      employeeCode:
+      json['employeeCode'] as String?,
+
+      fullName:
+      json['fullName'] as String?,
+
+      companyName:
+      json['companyName'] as String?,
+
+      departmentName:
+      json['departmentName'] as String?,
+
+      matchedPose:
+      json['matchedPose'] as String?,
+
+      similarity:
+      (json['similarity'] as num?)?.toDouble(),
+
+      similarityMargin:
+      (json['similarityMargin'] as num?)?.toDouble(),
+
+      processingTimeMs:
+      json['processingTimeMs'] as int,
+
+      message:
+      json['message'] as String,
+    );
+  }
+}
+
+========================================
+E:\falconBiometrics\lib\features\home\screens\biometric_dashboard.dart
+========================================
+import 'package:falcon_biometrics/features/anti_spoofing/screens/anti_spoofing_test_screen.dart';
+import 'package:falcon_biometrics/features/liveness/screens/liveness_screen.dart';
+import 'package:flutter/material.dart';
+
+import '../../face_enrollment/screens/face_enrollment_screen.dart';
+
+import '../../face_recognition/screens/face_recognition_screen.dart';
+
+import '../../employee_registry/screens/registered_employees_screen.dart';
+
+import '../../employee_registration/screens/employee_management_screen.dart';
+
+import '../../employee_registration/services/central_employee_service.dart';
+
+import '../../authentication/models/auth_user.dart';
+class BiometricDashboard extends StatefulWidget {
+
+  final AuthUser currentUser;
+
+  final Future<void> Function() onLogout;
+
+  const BiometricDashboard({
+    super.key,
+    required this.currentUser,
+    required this.onLogout,
+  });
+
+  @override
+  State<BiometricDashboard> createState() =>
+      _BiometricDashboardState();
+}
+
+class _BiometricDashboardState
+    extends State<BiometricDashboard> {
+  bool get _canManageEmployees =>
+      widget.currentUser.isAdmin ||
+          widget.currentUser.isHr;
+  final CentralEmployeeService _employeeService =
+  CentralEmployeeService();
+
+  int _totalEmployees = 0;
+
+  int _rejectedEmployees = 0;
+
+  int _pendingEmployees = 0;
+
+  int _approvedEmployees = 0;
+  int _inactiveEmployees = 0;
+
+  bool _isLoading = false;
+
+  bool _isNavigating = false;
+
+  String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+
+    _loadStatistics();
+  }
+
+  // ==========================================
+  // LOAD STATISTICS
+  // ==========================================
+
+  Future<void> _loadStatistics() async {
+    if (!mounted || !_canManageEmployees || _isLoading) return;
+
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+    });
+
+    try {
+      final employees = await _employeeService.getAllEmployees();
+      if (!mounted) return;
+
+      setState(() {
+        _totalEmployees = employees.length;
+        _rejectedEmployees = employees.where((e) => e.isRejected).length;
+        _pendingEmployees = employees.where((e) => e.isPendingApproval).length;
+        _approvedEmployees = employees.where((e) => e.isApproved).length;
+        _inactiveEmployees = employees.where((e) => e.isInactive).length;
+        _isLoading = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'Unable to load central statistics: $error';
+      });
+    }
+  }
+
+  // ==========================================
+  // SCREEN NAVIGATION
+  // ==========================================
+
+  Future<void> _openScreen(
+      Widget screen,
+      ) async {
+    if (_isNavigating) return;
+
+    setState(() {
+      _isNavigating = true;
+    });
+
+    try {
+      await Navigator.push(
+        context,
+
+        MaterialPageRoute(
+          builder: (context) => screen,
+        ),
+      );
+
+      if (!mounted) return;
+
+      await _loadStatistics();
+
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isNavigating = false;
+        });
+      }
+    }
+  }
+
+  // ==========================================
+  // MAIN UI
+  // ==========================================
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Falcon Biometrics'),
+
+        actions: [
+
+          // REFRESH BUTTON
+          if (_canManageEmployees)
+          IconButton(
+            tooltip: 'Refresh',
+
+            onPressed: _isLoading || _isNavigating
+                ? null
+                : _loadStatistics,
+
+            icon: const Icon(Icons.refresh),
+          ),
+
+          // LOGOUT BUTTON
+          IconButton(
+            tooltip: 'Logout',
+
+            onPressed: _isNavigating
+                ? null
+                : () async {
+              await widget.onLogout();
+            },
+
+            icon: const Icon(Icons.logout),
+          ),
+        ],
+      ),
+
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+
+          child: Column(
+            crossAxisAlignment:
+            CrossAxisAlignment.stretch,
+
+            children: [
+              _buildHeader(),
+
+              const SizedBox(height: 20),
+
+              if (_canManageEmployees) _buildStatistics(),
+
+              const SizedBox(height: 24),
+
+              const Text(
+                'Biometric Modules',
+
+                style: TextStyle(
+                  fontSize: 20,
+
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+
+              const SizedBox(height: 12),
+
+              _buildModule(
+                title: 'Employee Registration',
+
+                description:
+                'Register employee details and face',
+
+                icon: Icons.face_retouching_natural,
+
+                color: Colors.blue,
+
+                onTap: () => _openScreen(
+                  const FaceEnrollmentScreen(),
+                ),
+              ),
+
+              if (_canManageEmployees)
+              _buildModule(
+                title: 'Employee Management',
+
+                description:
+                'View employee registrations '
+                    'and approval status',
+
+                icon: Icons.groups,
+
+                color: Colors.green,
+
+                onTap: () => _openScreen(
+                  const EmployeeManagementScreen(),
+                ),
+              ),
+
+              _buildModule(
+                title: 'Face Recognition',
+
+                description:
+                'Test existing biometric recognition',
+
+                icon: Icons.fingerprint,
+
+                color: Colors.purple,
+
+                onTap: () => _openScreen(
+                  const FaceRecognitionScreen(),
+                ),
+              ),
+              const SizedBox(height: 12),
+
+// ADD NEW LIVENESS MODULE HERE
+              _buildModule(
+                title: 'Anti-Spoofing Test',
+                description: 'Test real and fake face detection',
+                icon: Icons.shield_outlined,
+                color: Colors.teal,
+                onTap: () {
+                  _openScreen(
+                    const AntiSpoofingTestScreen(),
+                  );
+                },
+              ),
+              _buildModule(
+                title: 'Liveness Verification',
+                description: 'Blink and head movement verification',
+                icon: Icons.shield_outlined,
+                color: Colors.teal,
+                onTap: () => _openScreen(
+                  const LivenessScreen(),
+                ),
+              ),
+              _buildModule(
+                title: 'HR Approval',
+
+                description:
+                'Requires central backend connection',
+
+                icon: Icons.verified_user,
+
+                color: Colors.orange,
+
+                onTap: null,
+              ),
+
+              const SizedBox(height: 16),
+
+              const Text(
+                'Development Tools',
+
+                style: TextStyle(
+                  fontSize: 18,
+
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+
+              const SizedBox(height: 12),
+
+              _buildModule(
+                title: 'Legacy Biometric Templates',
+
+                description:
+                'Manage previous test registrations',
+
+                icon: Icons.storage,
+
+                color: Colors.blueGrey,
+
+                onTap: () => _openScreen(
+                  const RegisteredEmployeesScreen(),
+                ),
+              ),
+
+              const SizedBox(height: 24),
+
+              const Text(
+                'FALCON GROUP',
+
+                textAlign: TextAlign.center,
+
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+
+                  color: Colors.grey,
+                ),
+              ),
+
+              const SizedBox(height: 6),
+
+              const Text(
+                'Biometric Development Mode\n'
+                    'Attendance recording is not enabled',
+
+                textAlign: TextAlign.center,
+
+                style: TextStyle(
+                  color: Colors.grey,
+
+                  fontSize: 12,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ==========================================
+  // HEADER
+  // ==========================================
+
+  Widget _buildHeader() {
+    return Container(
+      padding: const EdgeInsets.all(24),
+
+      decoration: BoxDecoration(
+        color: const Color(0xFF0F172A),
+
+        borderRadius:
+        BorderRadius.circular(20),
+      ),
+
+      child: const Column(
+        crossAxisAlignment:
+        CrossAxisAlignment.start,
+
+        children: [
+          Icon(
+            Icons.fingerprint,
+
+            color: Colors.white,
+
+            size: 48,
+          ),
+
+          SizedBox(height: 15),
+
+          Text(
+            'FALCON BIOMETRICS',
+
+            style: TextStyle(
+              color: Colors.white,
+
+              fontSize: 23,
+
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+
+          SizedBox(height: 8),
+
+          Text(
+            'Employee Attendance System',
+
+            style: TextStyle(
+              color: Colors.white70,
+
+              fontSize: 15,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ==========================================
+  // STATISTICS
+  // ==========================================
+
+  Widget _buildStatistics() {
+    if (_isLoading) {
+      return const Center(
+        child: CircularProgressIndicator(),
+      );
+    }
+
+    if (_errorMessage != null) {
+      return Card(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+
+              child: Text(
+                _errorMessage!,
+              ),
+            ),
+
+            TextButton(
+              onPressed: _loadStatistics,
+
+              child: const Text('RETRY'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: _statistic(
+                'Total Central Registrations',
+                _totalEmployees,
+                Icons.groups,
+                Colors.blue,
+              ),
+            ),
+
+            const SizedBox(width: 10),
+
+            Expanded(
+              child: _statistic(
+                'Rejected Employees',
+                _rejectedEmployees,
+                Icons.cancel_outlined,
+                Colors.red,
+              ),
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 10),
+
+        Row(
+          children: [
+            Expanded(
+              child: _statistic(
+                'Pending Approval',
+                _pendingEmployees,
+                Icons.pending_actions,
+                Colors.orange,
+              ),
+            ),
+
+            const SizedBox(width: 10),
+
+            Expanded(
+              child: _statistic(
+                'Approved Employees',
+                _approvedEmployees,
+                Icons.verified_user,
+                Colors.green,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          child: _statistic(
+            'Inactive Employees',
+            _inactiveEmployees,
+            Icons.person_off_outlined,
+            Colors.grey,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _statistic(
+      String label,
+      int count,
+      IconData icon,
+      Color color,
+      ) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+
+        child: Column(
+          children: [
+            Icon(
+              icon,
+
+              size: 32,
+
+              color: color,
+            ),
+
+            const SizedBox(height: 8),
+
+            Text(
+              '$count',
+
+              style: TextStyle(
+                fontSize: 28,
+
+                fontWeight: FontWeight.bold,
+
+                color: color,
+              ),
+            ),
+
+            Text(
+              label,
+
+              textAlign: TextAlign.center,
+
+              style: const TextStyle(
+                fontSize: 12,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ==========================================
+  // MODULE CARD
+  // ==========================================
+
+  Widget _buildModule({
+    required String title,
+
+    required String description,
+
+    required IconData icon,
+
+    required Color color,
+
+    required VoidCallback? onTap,
+  }) {
+    return Card(
+      margin: const EdgeInsets.only(
+        bottom: 12,
+      ),
+
+      child: ListTile(
+        enabled:
+        onTap != null && !_isNavigating,
+
+        contentPadding:
+        const EdgeInsets.all(16),
+
+        leading: Container(
+          width: 52,
+
+          height: 52,
+
+          decoration: BoxDecoration(
+            color: color.withAlpha(30),
+
+            borderRadius:
+            BorderRadius.circular(12),
+          ),
+
+          child: Icon(
+            icon,
+
+            color: color,
+
+            size: 30,
+          ),
+        ),
+
+        title: Text(
+          title,
+
+          style: const TextStyle(
+            fontWeight: FontWeight.bold,
+
+            fontSize: 16,
+          ),
+        ),
+
+        subtitle: Padding(
+          padding: const EdgeInsets.only(
+            top: 6,
+          ),
+
+          child: Text(description),
+        ),
+
+        trailing: Icon(
+          onTap == null
+              ? Icons.lock_outline
+              : Icons.chevron_right,
+        ),
+
+        onTap:
+        _isNavigating ? null : onTap,
+      ),
+    );
+  }
+}
+
