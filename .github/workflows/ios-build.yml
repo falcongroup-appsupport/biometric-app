@@ -26,18 +26,58 @@ jobs:
         run: |
           flutter config --enable-ios
           flutter config --enable-swift-package-manager
+          flutter doctor -v
 
-      - name: Install Flutter dependencies
+      - name: Clean project
+        run: flutter clean
+
+      - name: Install dependencies
         run: flutter pub get
 
-      - name: Build iOS
+      - name: Build iOS application
         run: |
           flutter build ios \
             --release \
             --no-codesign \
             --dart-define=API_BASE_URL=http://falconlabdubai.dyndns.org:8094
 
-      - name: Create unsigned IPA
+      - name: Fix ML Kit resource bundle location
+        run: |
+          set -e
+
+          APP="build/ios/iphoneos/Runner.app"
+
+          SOURCE="$APP/Frameworks/MLKitFaceDetection.framework/GoogleMVFaceDetectorResources.bundle"
+
+          DESTINATION="$APP/GoogleMVFaceDetectorResources.bundle"
+
+          echo "Checking ML Kit resources..."
+
+          if [ ! -d "$SOURCE" ]; then
+            echo "ERROR: ML Kit resource bundle not found"
+            exit 1
+          fi
+
+          if [ ! -d "$DESTINATION" ]; then
+            ditto "$SOURCE" "$DESTINATION"
+          fi
+
+          echo "ML Kit resources copied to application root"
+
+          ls -lah "$DESTINATION"
+
+          echo "Verifying face detection model..."
+
+          test -s "$DESTINATION/fssd_100_8bit_v1.tflite"
+
+          echo "Resource verification successful"
+
+      - name: Inspect application resources
+        run: |
+          find build/ios/iphoneos/Runner.app \
+            -name "GoogleMVFaceDetectorResources.bundle"
+
+      - name: Create IPA
         run: |
           mkdir -p Payload
 
@@ -45,10 +85,11 @@ jobs:
 
           zip -qry FalconBiometrics.ipa Payload
 
-      - name: Inspect IPA contents
+      - name: Verify IPA contents
         run: |
           unzip -l FalconBiometrics.ipa > ipa-contents.txt
-          grep -Ei 'bundle|mlkit|face|google' ipa-contents.txt || true
+
+          grep "GoogleMVFaceDetectorResources.bundle" ipa-contents.txt
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
