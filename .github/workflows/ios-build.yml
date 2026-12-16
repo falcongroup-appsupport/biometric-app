@@ -25,49 +25,19 @@ jobs:
       - name: Configure Flutter
         run: |
           flutter config --enable-ios
-          flutter config --no-enable-swift-package-manager
-          flutter doctor -v
-
-      - name: Clean project
-        run: flutter clean
+          flutter config --enable-swift-package-manager
 
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Check CocoaPods
-        run: pod --version
-
-      - name: Update CocoaPods repositories
-        run: pod repo update
-
-      - name: Build iOS application
+      - name: Build iOS
         run: |
           flutter build ios \
             --release \
             --no-codesign \
             --dart-define=API_BASE_URL=http://falconlabdubai.dyndns.org:8094
 
-      - name: Verify ML Kit resources
-        run: |
-          echo "===== CocoaPods dependencies ====="
-
-          if [ -f ios/Podfile.lock ]; then
-            cat ios/Podfile.lock
-          fi
-
-          echo "===== Application resource bundles ====="
-
-          find build/ios/iphoneos/Runner.app \
-            -type d -name "*.bundle"
-
-          echo "===== ML Kit resources ====="
-
-          find build/ios/iphoneos/Runner.app \
-            -iname "*mlkit*" \
-            -o -iname "*face*" \
-            -o -iname "*google*"
-
-      - name: Create IPA
+      - name: Create unsigned IPA
         run: |
           mkdir -p Payload
 
@@ -75,9 +45,16 @@ jobs:
 
           zip -qry FalconBiometrics.ipa Payload
 
+      - name: Inspect IPA contents
+        run: |
+          unzip -l FalconBiometrics.ipa > ipa-contents.txt
+          grep -Ei 'bundle|mlkit|face|google' ipa-contents.txt || true
+
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: FalconBiometrics-iOS
-          path: FalconBiometrics.ipa
+          path: |
+            FalconBiometrics.ipa
+            ipa-contents.txt
           retention-days: 7
