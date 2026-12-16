@@ -109,8 +109,26 @@ class ContinuousVerificationService {
           debugPrint('Normalized attendance frame: ${image.width}x${image.height}, rotation=${normalized.rotation}, format=${frame.format.group}');
         }
         final detectClock = Stopwatch()..start();
-        final faces = await detector.processImage(normalized.input);
-        debugPrint('Face detection: ${detectClock.elapsedMilliseconds} ms');
+        final faces = await detector.processImage(
+          normalized.input,
+        );
+
+        debugPrint(
+          '[MLKIT RESULT] '
+              'faces=${faces.length}, '
+              'width=${image.width}, '
+              'height=${image.height}, '
+              'rotation=${normalized.rotation}, '
+              'processing=${detectClock.elapsedMilliseconds} ms',
+        );
+
+        for (final face in faces) {
+          debugPrint(
+            '[MLKIT FACE] '
+                'width=${face.boundingBox.width}, '
+                'height=${face.boundingBox.height}',
+          );
+        }
         if (expired()) return;
         final ranked = faces.toList()..sort((a,b) => _area(b.boundingBox).compareTo(_area(a.boundingBox)));
         if (ranked.isEmpty) { if (clock.elapsedMilliseconds-lastSeen > 2500) reset(); lastReason = 'No face visible.'; return; }
