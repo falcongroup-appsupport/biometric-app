@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:falcon_biometrics/core/theme/app_theme.dart';
 
 import '../../camera/services/camera_service.dart';
+import '../../camera/services/ios_frame_capture_service.dart';
 import '../../camera/widgets/face_guide_painter.dart';
 
 import '../../face_recognition/services/face_embedding_service.dart';
@@ -51,6 +52,8 @@ class _FaceEnrollmentScreenState
 
   final CameraService _cameraService =
   CameraService();
+
+  final _iosFrameCapture = IosFrameCaptureService();
 
   final FaceEnrollmentService _enrollmentService =
   FaceEnrollmentService();
@@ -305,18 +308,22 @@ class _FaceEnrollmentScreenState
     }
 
     try {
-      // Capture photograph.
-
-      image = await controller.takePicture();
-
-      // Validate pose, crop face and generate
-      // 128-dimensional biometric embedding.
-
-      final capture =
-      await _enrollmentService.captureTemplate(
-        image.path,
-        requiredPose,
-      );
+      final FaceCaptureResult capture;
+      if (Platform.isIOS) {
+        final frame = await _iosFrameCapture.capture(controller);
+        if (!_canUpdate || !_isActive || !_isEnrolling ||
+            _cameraController != controller) return;
+        capture = await _enrollmentService.captureTemplateFromFrame(
+          frame,
+          requiredPose,
+        );
+      } else {
+        image = await controller.takePicture();
+        capture = await _enrollmentService.captureTemplate(
+          image.path,
+          requiredPose,
+        );
+      }
 
       if (!_canUpdate ||
           !_isActive ||
@@ -393,7 +400,10 @@ class _FaceEnrollmentScreenState
 
       debugPrint('-------------------------');
 
-    } catch (error) {
+    } catch (error, stack) {
+      if (Platform.isIOS) {
+        debugPrint('[IOS ENROLLMENT] Capture failed: $error\n$stack');
+      }
 
       if (!_canUpdate ||
           !_isActive ||

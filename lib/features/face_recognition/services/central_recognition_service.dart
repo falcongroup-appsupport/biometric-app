@@ -1,6 +1,9 @@
 
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
+import '../../biometric_verification/services/normalized_camera_frame.dart';
+
 import 'package:dio/dio.dart';
 import 'package:falcon_biometrics/features/anti_spoofing/config/anti_spoofing_config.dart';
 import 'package:falcon_biometrics/features/anti_spoofing/services/anti_spoofing_service.dart';
@@ -74,6 +77,26 @@ class CentralRecognitionService {
   Future<CentralRecognitionResult> recognizeEmployee(
       String imagePath,
       ) async {
+    return _recognizeEmployee(
+      inputImage: InputImage.fromFilePath(imagePath),
+      imagePath: imagePath,
+    );
+  }
+
+  Future<CentralRecognitionResult> recognizeFrame(
+    NormalizedCameraFrame frame,
+  ) {
+    return _recognizeEmployee(
+      inputImage: frame.input,
+      normalizedFrame: frame,
+    );
+  }
+
+  Future<CentralRecognitionResult> _recognizeEmployee({
+    required InputImage inputImage,
+    String? imagePath,
+    NormalizedCameraFrame? normalizedFrame,
+  }) async {
     if (_isDisposed || !_isInitialized) {
       throw StateError(
         'Recognition service is not initialized',
@@ -93,13 +116,10 @@ class CentralRecognitionService {
       // STEP 1: DETECT FACE
       // ======================================
 
-      final inputImage =
-      InputImage.fromFilePath(imagePath);
-
-      final faces =
-      await _faceDetector.processImage(
-        inputImage,
-      );
+      final faces = await _faceDetector.processImage(inputImage);
+      if (normalizedFrame != null) {
+        debugPrint('[IOS RECOGNITION] faces=${faces.length}');
+      }
 
       if (faces.isEmpty) {
         return _notRecognized(
@@ -136,6 +156,7 @@ class CentralRecognitionService {
       final livenessResult =
       await _antiSpoofingService.checkLiveness(
         imagePath: imagePath,
+        image: normalizedFrame?.image,
         boundingBox: boundingBox,
       );
 
@@ -168,11 +189,19 @@ class CentralRecognitionService {
       // STEP 4: GENERATE FACE EMBEDDING
       // ======================================
 
-      final embedding =
-      await _embeddingService.generateEmbedding(
-        imagePath,
-        boundingBox: boundingBox,
-      );
+      final embedding = normalizedFrame != null
+          ? await _embeddingService.generateEmbeddingFromImage(
+              image: normalizedFrame.image,
+              boundingBox: boundingBox,
+              normalizedFrame: normalizedFrame,
+            )
+          : await _embeddingService.generateEmbedding(
+              imagePath!,
+              boundingBox: boundingBox,
+            );
+      if (normalizedFrame != null) {
+        debugPrint('[IOS RECOGNITION] Embedding generated: ${embedding.length} features');
+      }
 
       // ======================================
       // STEP 5: VALIDATE EMBEDDING

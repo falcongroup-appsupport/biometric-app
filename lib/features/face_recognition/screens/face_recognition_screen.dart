@@ -5,8 +5,10 @@ import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 
 import '../../camera/services/camera_service.dart';
+import '../../camera/services/ios_frame_capture_service.dart';
 import '../../camera/widgets/face_guide_painter.dart';
 
+import '../../../core/network/api_exception.dart';
 import '../models/central_recognition_result.dart';
 import '../services/central_recognition_service.dart';
 
@@ -26,6 +28,8 @@ class _FaceRecognitionScreenState
 
   final CameraService _cameraService =
   CameraService();
+
+  final _iosFrameCapture = IosFrameCaptureService();
 
   final CentralRecognitionService
   _recognitionService =
@@ -230,13 +234,18 @@ class _FaceRecognitionScreenState
     }
 
     try {
-      image = await controller.takePicture();
-      if (!_canUpdate || !_isScanning || !_isActive ||
-          generation != _scanGeneration) return;
-
-      final result =
-      await _recognitionService
-          .recognizeEmployee(image.path);
+      final CentralRecognitionResult result;
+      if (Platform.isIOS) {
+        final frame = await _iosFrameCapture.capture(controller);
+        if (!_canUpdate || !_isScanning || !_isActive ||
+            generation != _scanGeneration) return;
+        result = await _recognitionService.recognizeFrame(frame);
+      } else {
+        image = await controller.takePicture();
+        if (!_canUpdate || !_isScanning || !_isActive ||
+            generation != _scanGeneration) return;
+        result = await _recognitionService.recognizeEmployee(image.path);
+      }
 
       if (!_canUpdate ||
           !_isScanning ||
@@ -256,7 +265,10 @@ class _FaceRecognitionScreenState
         }
       });
 
-    } catch (_) {
+    } catch (error, stack) {
+      if (Platform.isIOS) {
+        debugPrint('[IOS RECOGNITION] Failed: ${error.runtimeType}\n$stack');
+      }
       if (!_canUpdate ||
           !_isScanning ||
           !_isActive ||
@@ -267,7 +279,9 @@ class _FaceRecognitionScreenState
       setState(() {
         _result = null;
 
-        _message = 'Recognition failed. Press START to retry.';
+        _message = Platform.isIOS
+            ? _recognitionErrorMessage(error)
+            : 'Recognition failed. Press START to retry.';
         _recognitionTimer?.cancel();
         _isScanning = false;
       });
@@ -300,6 +314,15 @@ class _FaceRecognitionScreenState
   // ==========================================
   // STOP RECOGNITION
   // ==========================================
+
+  String _recognitionErrorMessage(Object error) {
+    if (error is ApiException) return error.message;
+    if (error is StateError) return error.message.toString();
+    if (error is CameraException) {
+      return 'Camera error: ${error.code}. Press START to retry.';
+    }
+    return 'Recognition processing failed (${error.runtimeType}). Press START to retry.';
+  }
 
   void _stopRecognition() {
     _recognitionTimer?.cancel();

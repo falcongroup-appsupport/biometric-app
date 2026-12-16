@@ -4,6 +4,7 @@ import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 
 import '../../camera/services/camera_service.dart';
+import '../../camera/services/ios_frame_capture_service.dart';
 import '../../camera/widgets/face_guide_painter.dart';
 
 import '../../face_enrollment/models/face_pose.dart';
@@ -33,6 +34,8 @@ class _ReenrollmentCaptureScreenState
 
   final CameraService _cameraService =
   CameraService();
+
+  final _iosFrameCapture = IosFrameCaptureService();
 
   final FaceEnrollmentService _enrollmentService =
   FaceEnrollmentService();
@@ -256,15 +259,22 @@ class _ReenrollmentCaptureScreenState
 
         final pose = _currentPose;
 
-        final image = await controller.takePicture();
-
-        imagePath = image.path;
-
-        final result =
-        await _enrollmentService.captureTemplate(
-          imagePath,
-          pose,
-        );
+        final FaceCaptureResult result;
+        if (Platform.isIOS) {
+          final frame = await _iosFrameCapture.capture(controller);
+          if (_isDisposed || !_isActive) return;
+          result = await _enrollmentService.captureTemplateFromFrame(
+            frame,
+            pose,
+          );
+        } else {
+          final image = await controller.takePicture();
+          imagePath = image.path;
+          result = await _enrollmentService.captureTemplate(
+            imagePath,
+            pose,
+          );
+        }
 
         if (_isDisposed || !_isActive) return;
 
@@ -284,7 +294,10 @@ class _ReenrollmentCaptureScreenState
           await _releaseCamera();
         }
 
-      } catch (error) {
+      } catch (error, stack) {
+        if (Platform.isIOS) {
+          debugPrint('[IOS REENROLLMENT] Capture failed: $error\n$stack');
+        }
         _update(() {
           _errorMessage = error.toString();
         });
