@@ -23,10 +23,25 @@ class NormalizedCameraFrameService {
       DeviceOrientation.landscapeRight: 270};
     final sensor = controller.description.sensorOrientation;
     final device = orientations[controller.value.deviceOrientation]!;
-    final degrees = Platform.isIOS ? sensor :
-      (sensor + (controller.description.lensDirection == CameraLensDirection.front ? device : -device) + 360) % 360;
+    final degrees = Platform.isIOS
+        ? 0
+        : (sensor +
+        (controller.description.lensDirection ==
+            CameraLensDirection.front
+            ? device
+            : -device) +
+        360) %
+        360;
     final rotation = InputImageRotationValue.fromRawValue(degrees);
     if (rotation == null) throw StateError('Unsupported sensor rotation: $degrees');
+    print(
+      'Camera platform: ${Platform.operatingSystem}, '
+          'frame: ${frame.width}x${frame.height}, '
+          'format: ${frame.format.group}, '
+          'sensor: $sensor, '
+          'device: $device, '
+          'rotation: $degrees',
+    );
     final image = _converter.convert(image: frame, rotation: rotation);
     return fromUprightImage(image, degrees);
   }
