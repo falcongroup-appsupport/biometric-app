@@ -12,41 +12,67 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Checkout source code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Flutter
+      - name: Install Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: "3.50.2"
+          flutter-version: '3.50.2'
           cache: true
-
-      - name: Check environment
-        run: |
-          flutter --version
-          xcodebuild -version
-          flutter doctor -v
 
       - name: Configure Flutter
         run: |
           flutter config --enable-ios
-          flutter config --enable-swift-package-manager
+          flutter config --no-enable-swift-package-manager
+          flutter doctor -v
 
-      - name: Install dependencies
+      - name: Clean project
+        run: flutter clean
+
+      - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Build iOS
+      - name: Check CocoaPods
+        run: pod --version
+
+      - name: Update CocoaPods repositories
+        run: pod repo update
+
+      - name: Build iOS application
         run: |
           flutter build ios \
             --release \
             --no-codesign \
             --dart-define=API_BASE_URL=http://falconlabdubai.dyndns.org:8094
 
-      - name: Create unsigned IPA
+      - name: Verify ML Kit resources
+        run: |
+          echo "===== CocoaPods dependencies ====="
+
+          if [ -f ios/Podfile.lock ]; then
+            cat ios/Podfile.lock
+          fi
+
+          echo "===== Application resource bundles ====="
+
+          find build/ios/iphoneos/Runner.app \
+            -type d -name "*.bundle"
+
+          echo "===== ML Kit resources ====="
+
+          find build/ios/iphoneos/Runner.app \
+            -iname "*mlkit*" \
+            -o -iname "*face*" \
+            -o -iname "*google*"
+
+      - name: Create IPA
         run: |
           mkdir -p Payload
+
           cp -R build/ios/iphoneos/Runner.app Payload/
+
           zip -qry FalconBiometrics.ipa Payload
 
       - name: Upload IPA
